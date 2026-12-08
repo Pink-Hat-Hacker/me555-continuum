@@ -4,16 +4,13 @@
 *Design based on [SpiRobs](https://arxiv.org/pdf/2303.09861)*
 
 ## Team
-- Dylan | [LinkedIn]() | [Github]()
-- Jarvis | [LinkedIn]() | [Github]()
-- Kevin | [LinkedIn]() | [Github]()
-- Zoë | [LinkedIn]() | [Github]()
+- Dylan | [LinkedIn](https://www.linkedin.com/in/dylan-venditti) | [Github](https://github.com/dvendi1)
+- Jarvis | [LinkedIn](https://www.linkedin.com/in/boyan-jiang-50385235a/) | [Github](https://github.com/jby17)
+- Kevin | [LinkedIn](https://www.linkedin.com/in/kevinrivera1975) | [Github](https://github.com/Kreaver)
+- Zoë | [LinkedIn](https://www.linkedin.com/in/zoe-yoyo-valladares/) | [Github](https://github.com/Pink-Hat-Hacke)
 
----
 
-## How to Run Simulation
-
-### Virtual Env and Dependencies
+## Virtual Env and Dependencies
 
 **macos & linux**
 ```
@@ -22,10 +19,19 @@ source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 ```
 
-**windows**
-*I'll update this soon, idk yet*
+---
+
+## How to Run Simulation
 
 ### Run Interactive Mujoco Window
 1. `python3 -m mujoco.viewer --mjcf cr_v19.xml`
 2. Drag and drop cr_v19.xml into the window
 3. Open control dropdown & change tendon values 
+---
+
+## How to Run Controller
+
+
+
+
+
