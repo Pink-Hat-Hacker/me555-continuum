@@ -18,7 +18,7 @@
   "hardware": {
     "bridge": "st3215",
     "_comment_dir": "absolute path to YOUR st3215_tendon_control folder (multi_torque.py, spirob_teleop.py, scservo_sdk/)",
-    "st3215_dir": "../me555-continuum/st3215_tendon_control",
+    "st3215_dir": "../../../st3215_tendon_control",
     "servo_ids": [
       1,
       2,
