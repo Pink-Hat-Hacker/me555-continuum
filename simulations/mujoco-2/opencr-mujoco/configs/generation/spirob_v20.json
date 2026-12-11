@@ -32,7 +32,7 @@
  },
  "actuator_properties": {
   "tendon_actuator_type": "position",
-  "tendon_ctrlrange": "-0.08 0.08",
+  "tendon_ctrlrange": "-0.16 0.16",
   "tendon_kp": 3000,
   "tendon_kp_scaling": "none",
   "tendon_pretension": 1.0,

@@ -30,7 +30,7 @@ cfg = {
   "joint_limited": True, "joint_range": "-0.82 0.82", "vert_joint_range": "-0.82 0.82",
   "actuation_mode": "parallel_tendons",
   "actuation_details": {"segments": [{"number_of_tendons": 3, "distance_to_backbone": D}]},
-  "actuator_properties": {"tendon_actuator_type": "position", "tendon_ctrlrange": "-0.08 0.08",
+  "actuator_properties": {"tendon_actuator_type": "position", "tendon_ctrlrange": "-0.16 0.16",
       "tendon_kp": 3000, "tendon_kp_scaling": "none", "tendon_pretension": 1.0,
       "tendon_constraint_factor": 0.0, "tendon_timeconst": "0.0",   # 0 = one tendon site per link (mid-link); >0 adds end sites
       "tendon_forcelimited": "true", "tendon_forcerange": "-25 0"},
