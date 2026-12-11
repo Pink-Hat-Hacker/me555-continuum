@@ -1,0 +1,47 @@
+{
+  "_comment": "ME555 SpiRob V20 arm. Build the scene first: python make_spirob_model.py. Sim only: mjpython teleop.py --config spirob_v20_keyboard. Real arm: add --with-real (add --real-dry-run to test without servos).",
+  "scene": "assets/spirob_v20_tapered.xml",
+  "input_device": "tdcr_keyboard",
+  "controller": "tdcr_joint",
+  "controller_params": {
+    "_comment_geometry": "must match make_spirob_model.py (the tapered scene has no generation config to read them from)",
+    "tendon_distance_mm": 16.6,
+    "angle_offset_rad_ccw": [
+      0.5585
+    ],
+    "_comment_speed": "cable speed in m/s at full key/stick (0.04 = 40 mm/s, the hardware cap). Raise both for quicker, lower for finer",
+    "clark_speed_scale": 0.04,
+    "command_frame_offset_rad": 0.0,
+    "_comment_max": "largest bend, ~ metres of pull on the most-pulled cable (0.055 = 55 mm). Keep <= max_tendon_displacement_mm",
+    "max_clark": 0.055
+  },
+  "hardware": {
+    "bridge": "st3215",
+    "_comment_dir": "absolute path to YOUR st3215_tendon_control folder (multi_torque.py, spirob_teleop.py, scservo_sdk/)",
+    "st3215_dir": "../me555-continuum/st3215_tendon_control",
+    "servo_ids": [
+      1,
+      2,
+      3
+    ],
+    "max_speed_mm_per_sec": 40.0,
+    "position_gain": 10.0,
+    "torque_limit": 400,
+    "wind_stop_ma": 250.0,
+    "payout_scale": 0.45,
+    "tendon_scale_factor": 1.0,
+    "max_tendon_displacement_mm": 60.0
+  },
+  "viewer_params": {
+    "width": 1200,
+    "height": 900,
+    "show_left_ui": true,
+    "show_right_ui": true
+  },
+  "simulation_params": {
+    "timestep": null,
+    "render_fps": 60
+  },
+  "fps": 62.5,
+  "_comment_fps": "control updates per second = 1 / (sim_steps_per_frame 8 x 0.002 s); keeps clark_speed_scale in real units"
+}

@@ -99,6 +99,12 @@ def get_input_device(device_type: str):
         from opencr_mujoco.controllers.tdcr_keyboard_input_mapper import TDCRKeyboardInputMapper
 
         return TDCRKeyboardInputMapper()
+    elif device_type == "gamepad":
+        from opencr_mujoco.controllers.gamepad_tdcr_input_mapper import (
+            GamepadTDCRInputMapper,
+        )
+
+        return GamepadTDCRInputMapper()
     elif device_type == "combined_keyboard":
         from opencr_mujoco.controllers.combined_keyboard_input_mapper import (
             CombinedKeyboardInputMapper,
@@ -219,6 +225,10 @@ def apply_control_frame(
             dynamixel_bridge.send_sim_tendons(
                 joint_targets[joint_controller.tendon_actuator_ids]
             )
+            if hasattr(dynamixel_bridge, "log_frame"):  # ST3215 bridge: CSV log
+                dynamixel_bridge.log_frame(
+                    model, data, joint_controller.tendon_actuator_ids
+                )
     else:
         # Standard Franka (joint / IK) via dualsense or keyboard.
         dualsense = getattr(input_mapper, "dualsense", None)
@@ -314,6 +324,19 @@ def main():
         const=True,
         default=None,
         help="Mirror simulation to real robot via Dynamixel bridge",
+    )
+
+    parser.add_argument(
+        "--real-dry-run",
+        action="store_true",
+        help="With --with-real and an ST3215 config: run the bridge without servos",
+    )
+
+    parser.add_argument(
+        "--log",
+        type=str,
+        default=None,
+        help="ST3215 bridge: CSV log path (default logs/<time>.csv when --with-real)",
     )
 
     parser.add_argument(
@@ -657,6 +680,16 @@ def main():
             if use_gyro:
                 print("  - Gyroscope: enabled (task-space orientation control)")
 
+        # Optional cap on the bend (Clark-coordinate magnitude, ~ metres of cable pull).
+        # Without it the goal keeps integrating past what the hardware allows, and the
+        # arm has to "unwind" that excess before it reverses.
+        max_clark = config.get("controller_params", {}).get("max_clark")
+        kin = getattr(joint_controller, "kinematics", None)
+        if max_clark is not None and hasattr(kin, "max_clark_coords_magnitudes"):
+            kin.max_clark_coords_magnitudes[:] = max_clark
+        if hasattr(input_mapper, "attach_controller"):  # gamepad spring mode
+            input_mapper.attach_controller(joint_controller)
+
         # Print control info
         print(f"\nControl Configuration:")
         print(f"  - Input: {config['input_device']}")
@@ -695,14 +728,24 @@ def main():
         dynamixel_bridge = None
         if args.with_real and scene_info.get("is_tdcr", False):
             print("\nInitializing Dynamixel bridge for real robot control...")
-            from opencr_mujoco.dynamixel_bridge.dynamixel_bridge import DynamixelBridge
+            hardware = dict(config.get("hardware", {}))
+            if hardware.pop("bridge", "dynamixel") == "st3215":
+                import time as _time
+                from opencr_mujoco.st3215_bridge import ST3215Bridge
 
-            bridge_config = {
-                "device_name": args.device_name or "/dev/ttyUSB0",
-                # Add other config options here if needed based on robot model
-            }
+                hardware["device_name"] = args.device_name or hardware.get("device_name")
+                hardware["dry_run"] = args.real_dry_run or hardware.get("dry_run", False)
+                hardware["log_path"] = args.log or hardware.get("log_path") or (
+                    f"logs/{_time.strftime('%Y%m%d_%H%M%S')}.csv"
+                )
+                dynamixel_bridge = ST3215Bridge(hardware)
+            else:
+                from opencr_mujoco.dynamixel_bridge.dynamixel_bridge import (
+                    DynamixelBridge,
+                )
 
-            dynamixel_bridge = DynamixelBridge(bridge_config)
+                hardware["device_name"] = args.device_name or "/dev/ttyUSB0"
+                dynamixel_bridge = DynamixelBridge(hardware)
             if dynamixel_bridge.connect():
                 print("Real robot bridge connected successfully")
 

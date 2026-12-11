@@ -1,0 +1,56 @@
+{
+ "description": "ME555 SpiRob V20 arm: 1 segment, 13 links, 3 tendons. Built by make_spirob_model.py.",
+ "num_segments": 1,
+ "links_per_segment": {
+  "1": 13
+ },
+ "segment_lengths": {
+  "1": 0.303
+ },
+ "radius": 0.008,
+ "joints_per_link": 2,
+ "joint_config_mode": "material",
+ "material_properties": {
+  "youngs_modulus": 26000000.0,
+  "poisson_ratio": 0.3,
+  "outer_radius": 0.003608,
+  "inner_radius": 0,
+  "density": 1210,
+  "damping": 0.05938
+ },
+ "joint_limited": true,
+ "joint_range": "-0.82 0.82",
+ "vert_joint_range": "-0.82 0.82",
+ "actuation_mode": "parallel_tendons",
+ "actuation_details": {
+  "segments": [
+   {
+    "number_of_tendons": 3,
+    "distance_to_backbone": 0.0166
+   }
+  ]
+ },
+ "actuator_properties": {
+  "tendon_actuator_type": "position",
+  "tendon_ctrlrange": "-0.08 0.08",
+  "tendon_kp": 3000,
+  "tendon_kp_scaling": "none",
+  "tendon_pretension": 1.0,
+  "tendon_constraint_factor": 0.0,
+  "tendon_timeconst": "0.0",
+  "tendon_forcelimited": "true",
+  "tendon_forcerange": "-25 0"
+ },
+ "seg_offsets": [
+  0.5585
+ ],
+ "gravity": "0 0 -9.81",
+ "plane": true,
+ "plane_style": "checkered",
+ "disable_self_collision": true,
+ "mounting": {
+  "default_type": "world",
+  "world_pos": "0 0 0.0234",
+  "world_euler": "0 0 0"
+ }
+}
