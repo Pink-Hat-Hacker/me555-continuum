@@ -32,6 +32,7 @@ CONTROLS (also listed in the window)
               W/S = FAR up/down   G = next grasp stage (Pack > Reach > Wrap > Grasp > Release)
               H = whip   J = whip + grab   Space = relax (straight)   C = clear faults
               [ ] = rotate the picture to match where you sit   Q or Esc = quit (goes limp)
+    Speed     , / . (or pad D-pad down / up, or drag the slider) = cable speed down / up
     Trim      hold 1 / 2 / 3 = wind tendon A / B / C in; with Shift = let it out
               hold = / - = all three in / out (hold - to free a collapsed arm)
 """
@@ -48,21 +49,27 @@ NAMES = ["A", "B", "C"]
 TENDON_ANGLES_DEG = [32.0, 152.0, 272.0]   # where each tendon sits around the base (MATLAB legend)
 SCREEN_ROTATION_DEG = 0.0          # turns the picture so "up" on screen is "away from you"; [ ] keys
 
-PULL_MAX_MM = 50.0                 # cable pulled on the aim side at full NEAR. The MATLAB model's
-                                   # fullest curls use 76-107 mm: raise in steps once 50 looks safe
+PULL_MAX_MM = 100.0                # cable pulled on the aim side at full NEAR. The MATLAB model's
+                                   # fullest curls use 76-107 mm; the MuJoCo model spirals fully at ~150
 SQUEEZE_MM = 4.0                   # all three shortened by this when NEAR and FAR are both full
-PULL_LIMIT_MM = 150.0              # no cable is ever asked to move further than this from zero
-SLEW_MM_PER_S = 30.0               # how fast a cable target may move under manual control
+PULL_LIMIT_MM = 200.0              # no cable is ever asked to move further than this from zero
+                                   # (the spool holds ~3 turns = ~340 mm)
+SPEED_MM_PER_S = 60.0              # cable speed at start: manual moves, and the servo speed cap
+SPEED_MIN_MM_PER_S, SPEED_MAX_MM_PER_S = 10.0, 85.0   # ST3215 tops out near 85 mm/s on this spool
+SPEED_STEP_MM_PER_S = 5.0          # per , / . press
 MACRO_SLEW_MM_PER_S = 1000.0       # ... and during whip / stages (then only servo speed limits it)
 TRIM_MM_PER_S = 10.0               # trim keys
 TICK_HZ = 50
 
 # Servo side. Speed and strength are tied together: TORQUE_LIMIT caps how hard a servo can
 # pull, and also how fast it can spin. Raise both for a snappier whip, carefully.
-TORQUE_LIMIT = 400                 # 0..1000 = 0..100 % of stall torque
-MAX_SPEED_STEPS_S = 1200.0         # 4096 steps = 1 turn = ~115 mm of cable, so 1200 is ~33 mm/s
+TORQUE_LIMIT = 500                 # 0..1000 = 0..100 % of stall torque
+MAX_SPEED_STEPS_S = 2150.0         # 4096 steps = 1 turn = ~115 mm of cable, so 2150 is ~60 mm/s
+                                   # (Teleop sets it from the speed control; this is the default)
 POSITION_GAIN = 8.0                # steps/s of speed per step of error; lower if a servo buzzes
-WIND_STOP_MA = 250.0               # stop winding IN while motor current is above this (jam guard)
+WIND_STOP_MA = 400.0               # stop winding IN while motor current is above this (jam guard).
+                                   # This caps cable tension: 400 mA ~ 24 N (kt 1.08 N*m/A on the
+                                   # 18.25 mm spool, uncalibrated). Was 250 (~15 N)
 
 KEY_RATE = 0.7                     # NEAR / FAR change per second while a key is held
 AIM_RATE_DEG_S = 120.0             # A / D
@@ -140,13 +147,21 @@ class Teleop:
         self.live_near = self.live_far = 0.0   # gamepad: spring back when you let go
         self.stage = 0                         # 0 = free, else 1-based index into STAGES
         self.timeline = None
-        self.slew = SLEW_MM_PER_S
         self.sent = [0.0] * len(self.ids)
         self.faults = {}
+        self.set_speed(SPEED_MM_PER_S)
+
+    def set_speed(self, mm_s):
+        """Cable speed (mm/s) for manual moves, and the servos' speed cap (which also limits
+        stages and whip)."""
+        self.speed = clamp(mm_s, SPEED_MIN_MM_PER_S, SPEED_MAX_MM_PER_S)
+        if self.timeline is None:
+            self.slew = self.speed
+        self.bus.set_max_speed_mm(self.speed)
 
     # ---- manual input (anything here stops a running stage/whip where it is)
     def _manual(self):
-        self.timeline, self.slew = None, SLEW_MM_PER_S
+        self.timeline, self.slew = None, self.speed
 
     def set_vector(self, x, y):
         """Bend vector in the arm's frame: direction = aim, length (0..1) = NEAR."""
@@ -212,7 +227,7 @@ class Teleop:
         if self.timeline:
             self.near, self.far = self.timeline.advance(dt)
             if self.timeline.done:
-                self.timeline = None
+                self.timeline, self.slew = None, self.speed
         step = self.slew * dt
         self.sent = [s + clamp(t - s, -step, step) for s, t in zip(self.sent, self.targets())]
         for sid, f in zip(self.ids, self.sent):
@@ -256,6 +271,9 @@ class MockBus:
     def set_pull_mm(self, sid, mm):
         self.target[sid] = mm
 
+    def set_max_speed_mm(self, mm_s):
+        pass
+
     def release_all(self):
         pass
 
@@ -297,6 +315,9 @@ def with_length_control(bus_class):
             with self._lock:
                 self._goal[sid] = mm / self._mm_per_step[sid]
             self.set_torque(sid, 100)          # any pull above 0: keeps the motor on, feeds the watchdog
+
+        def set_max_speed_mm(self, mm_s):
+            self._max_speed = mm_s / min(self._mm_per_step.values())
 
         def _track(self, m, pos):
             d = super()._track(m, pos)
@@ -353,6 +374,7 @@ HELP = [
     ("Space / right-click  (pad B)", "relax"),
     ("1 2 3   (+Shift)", "trim tendon in (out)"),
     ("=   -", "trim all in / out"),
+    (",   .  (pad D-pad)", "speed down / up (or drag the slider)"),
     ("C   [ ]   Q", "clear faults, rotate view, quit"),
 ]
 
@@ -377,7 +399,12 @@ def run_window(bus, dry_run):
     teleop = Teleop(bus)
     rot = math.radians(SCREEN_ROTATION_DEG)
     cx, cy, R = 300, 310, 230
-    dragging, status, running = False, {}, True
+    dragging, sliding, status, running = False, False, {}, True
+    SLIDER = pygame.Rect(20, 94, 150, 12)
+
+    def slide_to(mx):
+        k = clamp((mx - SLIDER.x) / SLIDER.w, 0.0, 1.0)
+        teleop.set_speed(SPEED_MIN_MM_PER_S + k * (SPEED_MAX_MM_PER_S - SPEED_MIN_MM_PER_S))
 
     def to_screen(angle, r):
         return cx + r * math.cos(angle + rot), cy - r * math.sin(angle + rot)
@@ -403,6 +430,10 @@ def run_window(bus, dry_run):
         text("AIM", *to_screen(teleop.aim, R + 48), DIM, small)
         text(f"NEAR {near:4.2f}", 20, 16, NEAR_C)
         text(f"FAR  {far:4.2f}", 20, 42, FAR_C)
+        text(f"SPEED {teleop.speed:3.0f} mm/s", 20, 68)
+        pygame.draw.rect(screen, DIM, SLIDER, 1)
+        k = (teleop.speed - SPEED_MIN_MM_PER_S) / (SPEED_MAX_MM_PER_S - SPEED_MIN_MM_PER_S)
+        pygame.draw.rect(screen, FG, (SLIDER.x, SLIDER.y, k * SLIDER.w, SLIDER.h))
 
         x0, span = 620, max(teleop.pull_max, 1.0) * 1.3
         for i, sid in enumerate(teleop.ids):                    # cable bars: middle = zero, right = pulled in
@@ -466,13 +497,21 @@ def run_window(bus, dry_run):
                         teleop.clear_faults()
                     elif e.key in (pygame.K_LEFTBRACKET, pygame.K_RIGHTBRACKET):
                         rot += math.radians(15 if e.key == pygame.K_LEFTBRACKET else -15)
+                    elif e.key in (pygame.K_COMMA, pygame.K_PERIOD):
+                        teleop.set_speed(teleop.speed + SPEED_STEP_MM_PER_S
+                                         * (1 if e.key == pygame.K_PERIOD else -1))
                 elif e.type == pygame.MOUSEBUTTONDOWN:
-                    if e.button == 1 and math.hypot(e.pos[0] - cx, e.pos[1] - cy) <= R + 40:
+                    if e.button == 1 and SLIDER.inflate(0, 16).collidepoint(e.pos):
+                        sliding = True
+                        slide_to(e.pos[0])
+                    elif e.button == 1 and math.hypot(e.pos[0] - cx, e.pos[1] - cy) <= R + 40:
                         dragging = True
                     elif e.button == 3:
                         teleop.relax()
                 elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
-                    dragging = False
+                    dragging = sliding = False
+                elif e.type == pygame.MOUSEMOTION and sliding:
+                    slide_to(e.pos[0])
                 elif e.type == pygame.MOUSEWHEEL:
                     teleop.add_far(SCROLL_STEP * e.y)
                 elif e.type == pygame.CONTROLLERDEVICEADDED and pad is None:
@@ -489,6 +528,9 @@ def run_window(bus, dry_run):
                         teleop.whip()
                     elif e.button == pygame.CONTROLLER_BUTTON_Y:
                         teleop.whip(grab=True)
+                    elif e.button in (pygame.CONTROLLER_BUTTON_DPAD_UP, pygame.CONTROLLER_BUTTON_DPAD_DOWN):
+                        teleop.set_speed(teleop.speed + SPEED_STEP_MM_PER_S
+                                         * (1 if e.button == pygame.CONTROLLER_BUTTON_DPAD_UP else -1))
 
             keys = pygame.key.get_pressed()
             dx, dy = keys[pygame.K_RIGHT] - keys[pygame.K_LEFT], keys[pygame.K_UP] - keys[pygame.K_DOWN]
