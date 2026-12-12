@@ -1,5 +1,5 @@
 {
-  "_comment": "ME555 SpiRob V20 arm with an Xbox/PlayStation pad (pip install pygame-ce). Left stick bends (spring mode), A toggles hold mode, B straightens, RB precision. Add --with-real for the arm.",
+  "_comment": "ME555 SpiRob V20 arm with an Xbox/PlayStation pad (pip install pygame-ce). Left stick bends (spring mode), A toggles hold mode, B straightens, RB precision, RT/LT pull all tendons in/out, D-pad right/left/down pulls A/B/C (LB+D-pad lets it out). Add --with-real for the arm.",
   "scene": "assets/spirob_v20_tapered.xml",
   "input_device": "gamepad",
   "controller": "tdcr_joint",
@@ -13,7 +13,9 @@
     "clark_speed_scale": 0.04,
     "command_frame_offset_rad": 0.0,
     "_comment_max": "largest bend, ~ metres of pull on the most-pulled cable (0.055 = 55 mm). Keep <= max_tendon_displacement_mm",
-    "max_clark": 0.055
+    "max_clark": 0.055,
+    "_comment_pull": "extra pull per cable (m) from RT/LT and the D-pad, added to the bend; the bridge still clips each cable at max_tendon_displacement_mm",
+    "max_tendon_pull": 0.05
   },
   "hardware": {
     "bridge": "st3215",

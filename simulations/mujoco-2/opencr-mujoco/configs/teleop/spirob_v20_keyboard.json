@@ -13,7 +13,9 @@
     "clark_speed_scale": 0.06,
     "command_frame_offset_rad": 0.0,
     "_comment_max": "largest bend, ~ metres of pull on the most-pulled cable (0.15 = 150 mm ~ 480 deg, a full spiral: curl ~ pull / 16.6 mm). Keep <= max_tendon_displacement_mm and the scene ctrlrange",
-    "max_clark": 0.15
+    "max_clark": 0.15,
+    "_comment_pull": "extra pull per cable (m) from 1/2/3, Q/W/E, =/- (gamepad: RT/LT, D-pad). Added to the bend; the bridge still clips each cable at max_tendon_displacement_mm",
+    "max_tendon_pull": 0.05
   },
   "hardware": {
     "bridge": "st3215",

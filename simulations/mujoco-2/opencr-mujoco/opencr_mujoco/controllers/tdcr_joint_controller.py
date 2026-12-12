@@ -63,10 +63,13 @@ class TDCRJointController:
         independent_segments: bool = False,
         command_frame_offset_rad: float = 0.0,
         command_mirror_x: bool = False,
+        max_tendon_pull: float = 0.02,
     ):
         """Initialize TDCR joint controller.
 
         Args:
+            max_tendon_pull: Cap (m) on the extra per-cable pull from a command's
+                         'tendon_pull' (see compute_target_qpos).
             model: MuJoCo model containing TDCR
             data: MuJoCo data (optional, for reading current state)
             tendon_distance_mm: Distance from backbone to tendons (same for all segments or per-segment)
@@ -98,6 +101,7 @@ class TDCRJointController:
         self.clark_speed_scale = clark_speed_scale
         self.command_frame_offset_rad = command_frame_offset_rad
         self.command_mirror_x = command_mirror_x
+        self.max_tendon_pull = max_tendon_pull
         self.fps = fps
         self.dt = 1.0 / fps  # Time step for speed scaling
         self.tension_mode = tension_mode
@@ -172,6 +176,8 @@ class TDCRJointController:
 
         # Find tendon actuator IDs
         self._find_tendon_actuators()
+        # Extra pull on each cable (m, + = pulled in), added on top of the bend.
+        self.tendon_pull = np.zeros(len(self.tendon_actuator_ids))
 
         # Initialize from pretension keyframe if available
         self.pretension_lengths = None
@@ -303,6 +309,7 @@ class TDCRJointController:
         """Reset all segments to home position (pretension state)."""
         # Home is zero relative to pretension
         self.kinematics.set_goal_clark_coords_to_home()
+        self.tendon_pull[:] = 0.0
         print("Reset to home position")
 
     def set_current_segment(self, segment_idx: int):
@@ -331,6 +338,8 @@ class TDCRJointController:
                 - 'y': Y-axis command (-1 to 1)
                 - 'segment': Which segment to control (0 to n_segments-1)
                 - 'reset_home': Reset to home if True
+                - 'tendon_pull': optional per-cable rate (-1 to 1) for the current
+                  segment's tendons: + pulls that cable in, - lets it back out
             data: MuJoCo data (optional, for reading current state)
 
         Returns:
@@ -371,6 +380,25 @@ class TDCRJointController:
         target_tendons = self.kinematics.clark_coords_increment_to_tendon(
             clark_increment
         )
+
+        # A bend is zero-sum (one side in, the other out), so pulling all cables in
+        # at once needs this separate per-cable pull, at the same speed as bending.
+        rate = self.clark_speed_scale * self.dt
+        if command.get("reset_home", False):
+            self.tendon_pull = step_toward(
+                self.tendon_pull, np.zeros_like(self.tendon_pull), rate
+            )
+        elif command.get("tendon_pull") is not None:
+            n = int(self.n_tendons_per_segment[self.current_segment])
+            start = int(np.sum(self.n_tendons_per_segment[: self.current_segment]))
+            req = np.zeros(n)
+            given = np.clip(np.asarray(command["tendon_pull"], dtype=float)[:n], -1, 1)
+            req[: len(given)] = given
+            seg = self.tendon_pull[start : start + n]
+            self.tendon_pull[start : start + n] = np.clip(
+                seg + req * rate, 0.0, self.max_tendon_pull
+            )
+        target_tendons = target_tendons - self.tendon_pull
 
         # Build full control array (may include other actuators)
         target_qpos = np.zeros(self.model.nu)

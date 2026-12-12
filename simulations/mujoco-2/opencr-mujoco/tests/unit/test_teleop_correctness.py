@@ -207,6 +207,14 @@ class TestTDCRKeyboardMapper:
             # Z/X/C/V/B select segments 1-5 (clamped to max_segments)
             for char, seg in zip("zxc", range(3)):
                 assert cmd(shift, keyboard.KeyCode.from_char(char))["segment"] == seg
+            # 1/2/3 pull one tendon in, Q/W/E let it out, =/- all three (shifted chars too)
+            k = keyboard.KeyCode.from_char
+            assert cmd(shift, k("2"))["tendon_pull"] == [0.0, 1.0, 0.0]
+            assert cmd(shift, k("#"))["tendon_pull"] == [0.0, 0.0, 1.0]
+            assert cmd(shift, k("q"))["tendon_pull"] == [-1.0, 0.0, 0.0]
+            assert cmd(shift, k("+"))["tendon_pull"] == [1.0, 1.0, 1.0]
+            assert cmd(shift, k("-"), k("1"))["tendon_pull"] == [0.0, -1.0, -1.0]
+            assert cmd(k("1"))["x"] == 0.0 and "tendon_pull" not in cmd(k("1"))
         finally:
             mapper.stop() if hasattr(mapper, "stop") else None
 

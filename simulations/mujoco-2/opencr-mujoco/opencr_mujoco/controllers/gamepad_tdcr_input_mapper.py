@@ -10,6 +10,9 @@ Two ways the left stick can work (press A to switch, the console says which is a
   B (hold)          straighten at full speed
   RB (hold)         precision: half speed / half range
   A                 switch spring <-> hold
+  RT / LT           pull all three tendons in / let them out (analog)
+  D-pad right/left/down  pull tendon A (32 deg) / B (152 deg) / C (272 deg) in;
+                    hold LB with it to let that tendon out
 
 Needs pygame-ce (pip install pygame-ce) or pygame 2.x, like xbox_stream.py. Uses SDL's
 game-controller API, so the button layout is the same for Xbox and PlayStation pads.
@@ -40,6 +43,7 @@ class GamepadTDCRInputMapper:
             raise RuntimeError("no game controller found - plug it in (USB or Bluetooth) first")
         self.pad = sdl_controller.Controller(0)
         print(f"Gamepad: {self.pad.name}")
+        print("  RT/LT: pull all tendons in/out   D-pad right/left/down: pull A/B/C (LB+: out)")
         self.deadzone, self.max_clark, self.spring = deadzone, max_clark, spring
         self._a_was_down = False
         self.controller = None            # TDCRJointController, set by attach_controller()
@@ -74,6 +78,14 @@ class GamepadTDCRInputMapper:
         self._a_was_down = a
 
         cmd = {"x": 0.0, "y": 0.0, "segment": self.current_segment, "reset_home": False}
+        trig = lambda a: max(0.0, self.pad.get_axis(a) / AXIS_MAX)
+        both = trig(pg.CONTROLLER_AXIS_TRIGGERRIGHT) - trig(pg.CONTROLLER_AXIS_TRIGGERLEFT)
+        sign = -1.0 if self._button(pg.CONTROLLER_BUTTON_LEFTSHOULDER) else 1.0
+        cmd["tendon_pull"] = [
+            float(np.clip(sign * self._button(b) + both, -1.0, 1.0))
+            for b in (pg.CONTROLLER_BUTTON_DPAD_RIGHT, pg.CONTROLLER_BUTTON_DPAD_LEFT,
+                      pg.CONTROLLER_BUTTON_DPAD_DOWN)
+        ]
         if self._button(pg.CONTROLLER_BUTTON_B):
             cmd["reset_home"] = True
             return cmd

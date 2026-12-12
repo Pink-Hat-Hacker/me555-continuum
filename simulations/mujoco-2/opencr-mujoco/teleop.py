@@ -455,6 +455,7 @@ def main():
                     "command_frame_offset_rad", 0.0
                 ),
                 command_mirror_x=controller_params.get("command_mirror_x", False),
+                max_tendon_pull=controller_params.get("max_tendon_pull", 0.02),
             )
 
             # For TDCR, the input device IS the mapper
@@ -719,6 +720,8 @@ def main():
             print("\nTDCR Keyboard Controls (hold LSHIFT):")
             print("  - T/F/G/H: Control current segment (up/left/down/right)")
             print("  - Z/X/C/V/B: Select segments 1-5")
+            print("  - 1/2/3: Pull tendon A/B/C in   Q/W/E: let it out")
+            print("  - = / -: Pull all three in / out")
             print("  - R: Reset to home position")
         elif config["input_device"] == "combined_keyboard":
             # Combined control instructions are printed by the mapper itself

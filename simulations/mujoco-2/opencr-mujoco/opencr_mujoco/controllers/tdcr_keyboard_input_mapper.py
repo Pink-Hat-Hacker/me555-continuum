@@ -3,6 +3,8 @@
 Maps keyboard inputs to TDCR control commands using LSHIFT + keys:
 - LSHIFT + T/F/G/H: Control current segment (up/left/down/right)
 - LSHIFT + Z/X/C/V/B: Select segments 1-5
+- LSHIFT + 1/2/3: Pull tendon A/B/C in;  LSHIFT + Q/W/E: let it back out
+- LSHIFT + = / -: Pull all three tendons in / out
 - LSHIFT + R: Reset to home position
 """
 
@@ -48,6 +50,8 @@ class TDCRKeyboardInputMapper:
             f"  LSHIFT + {'/'.join(available_keys)}: Select segments 1-{self.max_segments}"
         )
 
+        print("  LSHIFT + 1/2/3: Pull tendon A/B/C in   LSHIFT + Q/W/E: let it out")
+        print("  LSHIFT + = / -: Pull all three in / out")
         print("  LSHIFT + R: Reset to home position")
 
     def stop(self):
@@ -69,6 +73,9 @@ class TDCRKeyboardInputMapper:
         except Exception:
             pass
 
+    def _held(self, chars: str) -> bool:
+        return any(keyboard.KeyCode.from_char(c) in self.current_keys for c in chars)
+
     def get_command(self) -> Dict[str, float]:
         """Get current control command based on pressed keys.
 
@@ -78,6 +85,7 @@ class TDCRKeyboardInputMapper:
                 - 'y': Y-axis command (-1 to 1)
                 - 'segment': Target segment (0-based, up to max_segments - 1)
                 - 'reset_home': True if home reset requested
+                - 'tendon_pull': per-tendon pull rate (-1 to 1), + = pull in
         """
         command = {
             "x": 0.0,
@@ -138,5 +146,12 @@ class TDCRKeyboardInputMapper:
             or keyboard.KeyCode.from_char("R") in self.current_keys
         ):
             command["reset_home"] = True
+
+        # Cable pulls. Shift is held, so also accept the shifted characters (US layout).
+        both = self._held("=+") - self._held("-_")
+        command["tendon_pull"] = [
+            max(-1.0, min(1.0, self._held(pull) - self._held(out) + both))
+            for pull, out in (("1!", "qQ"), ("2@", "wW"), ("3#", "eE"))
+        ]
 
         return command
