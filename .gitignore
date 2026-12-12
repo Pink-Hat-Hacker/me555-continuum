@@ -2,4 +2,4 @@
 __pycache__/
 graphify-out/
 .mujoco-venv
-simulations/mujoco-2/opencr-mujoco/logs/
+# simulations/mujoco-2/opencr-mujoco/logs/
