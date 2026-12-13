@@ -1,6 +1,9 @@
 """python -m unittest test_spirob_teleop  (no hardware, no window)"""
+import csv
 import math
+import tempfile
 import unittest
+from pathlib import Path
 
 import spirob_teleop as st
 
@@ -51,6 +54,26 @@ class TestSpeed(unittest.TestCase):
         bus.set_max_speed_mm(60)
         mm_per_step = 2 * math.pi * 18.25 / 4096
         self.assertAlmostEqual(bus._max_speed, 60 / mm_per_step)
+
+
+class TestSessionLog(unittest.TestCase):
+    def test_session_file_has_a_row_per_tick_with_these_columns(self):
+        tendon = ["cmd_mm", "meas_mm", "cmd_speed_mm_s", "meas_speed_mm_s", "tension_n", "current_ma"]
+        columns = ["t_s", "aim_deg", "near", "far"] + [f"{n}_{c}" for n in "ABC" for c in tendon]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "logs" / "session.csv"
+            t, log = st.Teleop(st.MockBus()), st.SessionLog(path, now=0.0)
+            t.set_vector(0.5, 0.0)
+            for i in range(1, 101):                  # moves, then sits still: still one row per tick
+                log.update(t, t.tick(0.02), i * 0.02)
+            log.close()
+            with open(path, newline="") as f:
+                reader = csv.DictReader(f)
+                rows = list(reader)
+        self.assertEqual(reader.fieldnames, columns)
+        self.assertEqual(len(rows), 100)
+        moved = float(rows[1]["A_meas_mm"]) - float(rows[0]["A_meas_mm"])
+        self.assertAlmostEqual(float(rows[1]["A_meas_speed_mm_s"]), moved / 0.02)
 
 
 if __name__ == "__main__":

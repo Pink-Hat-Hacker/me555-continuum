@@ -7,6 +7,21 @@ spirob_teleop.py - drive the three-tendon SpiRobs-style arm the way the paper's 
 
 Needs pygame (pip install pygame) and, for real servos, multi_torque.py in the same folder.
 
+LOGS: each session writes logs/<start time>.csv, one row per control tick (50 Hz), and after you
+quit, a .png next to it of aim, cable pull and tension (needs matplotlib). Columns, with units
+and signs; the last six repeat for tendons A, B and C (A_cmd_mm, ...). Empty = no value.
+    t_s               s since the session started
+    aim_deg           deg, 0..360, counterclockwise in the arm's frame (tendons at 32, 152, 272)
+    near, far         0..1
+    cmd_mm            mm of cable asked for. + = pulled in, - = let out, 0 = where it started
+    meas_mm           mm of cable the servo has actually moved, same signs
+    cmd_speed_mm_s    mm/s sent to the servo. + = winding in, - = paying out. Empty in --dry-run
+    meas_speed_mm_s   mm/s, change in meas_mm since the previous row, same signs
+    tension_n         N, filtered estimate from motor current (not a load cell, uncalibrated).
+                      + = servo driving to pull the cable tighter, - = driving to let it out
+                      (not compression: a cable cannot push). Empty in --dry-run
+    current_ma        mA, raw unfiltered motor current. A magnitude: never negative
+
 WHAT IS COMMANDED: CABLE LENGTH, NOT FORCE
 Each servo is told how many mm of cable to have pulled in (+) or let out (-) compared with
 where it was when the program started, and it turns either way to get there. (Force control
@@ -37,8 +52,11 @@ CONTROLS (also listed in the window)
               hold = / - = all three in / out (hold - to free a collapsed arm)
 """
 import argparse
+import csv
 import math
+import time
 from dataclasses import replace
+from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Configuration - edit these
@@ -66,6 +84,8 @@ TICK_HZ = 50
 TORQUE_LIMIT = 500                 # 0..1000 = 0..100 % of stall torque
 MAX_SPEED_STEPS_S = 2150.0         # 4096 steps = 1 turn = ~115 mm of cable, so 2150 is ~60 mm/s
                                    # (Teleop sets it from the speed control; this is the default)
+LOAD_SIGN = -1                     # these servos report load with the opposite sign: with +1,
+                                   # tension read negative while winding in and WIND_STOP_MA never tripped
 POSITION_GAIN = 8.0                # steps/s of speed per step of error; lower if a servo buzzes
 WIND_STOP_MA = 400.0               # stop winding IN while motor current is above this (jam guard).
                                    # This caps cable tension: 400 mA ~ 24 N (kt 1.08 N*m/A on the
@@ -88,6 +108,9 @@ GRASP_STAGE = 4                    # 1-based position of "Grasp" in STAGES
 # Whip: sawtooth on the far side (wind up, then let go at once); "grab" then pulls the aim side.
 WHIP_WIND_S, WHIP_HOLD_S, WHIP_GRAB_DELAY_S = 2.0, 0.3, 0.5
 COMMAND_TIMEOUT_S = 0.5
+
+LOG_DIR = Path(__file__).resolve().parent / "logs"
+DEBUG_PRINT_S = 0.25               # how often to print while moving
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +364,8 @@ def with_length_control(bus_class):
             out = super().status()
             for sid in out:
                 out[sid]["pull_mm"] = self._wound[sid] * self._mm_per_step[sid]
+                out[sid]["cmd_speed_mm_s"] = (out[sid]["speed_cmd"] * self.motors[sid].cfg.direction
+                                              * self._mm_per_step[sid])
             return out
 
     return LengthBus
@@ -353,9 +378,109 @@ def make_bus(dry_run, port=None):
     motors = sorted((m for m in MOTORS if m.id in SERVO_IDS), key=lambda m: SERVO_IDS.index(m.id))
     if len(motors) != len(SERVO_IDS):
         raise SystemExit(f"SERVO_IDS {SERVO_IDS} not all found in multi_torque.MOTORS")
-    motors = [replace(m, torque_limit=TORQUE_LIMIT) for m in motors]
+    motors = [replace(m, torque_limit=TORQUE_LIMIT, load_sign=LOAD_SIGN) for m in motors]
     return with_length_control(TorqueBus)(port or PORT, motors, command_timeout=COMMAND_TIMEOUT_S,
                                           watchdog_action="release", on_exit="release")
+
+
+# ---------------------------------------------------------------------------
+# Session log: terminal debug lines, one CSV row per tick, one PNG after quitting
+# ---------------------------------------------------------------------------
+TENDON_COLUMNS = ["cmd_mm", "meas_mm", "cmd_speed_mm_s", "meas_speed_mm_s", "tension_n", "current_ma"]
+LOG_COLUMNS = ["t_s", "aim_deg", "near", "far"] + [f"{n}_{c}" for n in NAMES for c in TENDON_COLUMNS]
+
+
+class SessionLog:
+    """Columns, units and signs are described at the top of the file."""
+
+    def __init__(self, path, now=None):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = open(self.path, "w", newline="", buffering=1)   # per line: survives a crash
+        self.writer = csv.DictWriter(self.file, fieldnames=LOG_COLUMNS)
+        self.writer.writeheader()
+        self.start = time.monotonic() if now is None else now
+        self.previous = None                   # (now, row) of the previous tick
+        self.printed, self.moved = -math.inf, False
+        self.events, self.peak = set(), {}
+
+    def update(self, teleop, status, now):
+        for sid, fault in teleop.faults.items():
+            if (sid, fault) not in self.events:
+                print(f"[debug] FAULT servo {sid}: {fault}")
+        self.events = set(teleop.faults.items())
+
+        near, far = teleop.totals()
+        row = {"t_s": now - self.start, "aim_deg": math.degrees(teleop.aim) % 360,
+               "near": near, "far": far}
+        then, last = self.previous or (None, {})
+        for name, sid, mm in zip(NAMES, teleop.ids, teleop.sent):
+            st = status.get(sid, {})
+            meas, was = st.get("pull_mm"), last.get(f"{name}_meas_mm")
+            row[f"{name}_cmd_mm"] = mm
+            row[f"{name}_meas_mm"] = meas
+            row[f"{name}_cmd_speed_mm_s"] = st.get("cmd_speed_mm_s")
+            row[f"{name}_meas_speed_mm_s"] = (
+                None if meas is None or was is None or now <= then else (meas - was) / (now - then))
+            row[f"{name}_tension_n"] = tension = st.get("force_n")
+            row[f"{name}_current_ma"] = st.get("current_ma")
+            if tension is not None:
+                self.peak[name] = max(self.peak.get(name, 0.0), abs(tension))
+            if abs(mm - last.get(f"{name}_cmd_mm", 0.0)) > 0.01:
+                self.moved = True
+        self.writer.writerow(row)
+        self.previous = now, row
+
+        if self.moved and now - self.printed >= DEBUG_PRINT_S:
+            self.printed, self.moved = now, False
+            cables = "  ".join(
+                f"{n} {row[f'{n}_cmd_mm']:+6.1f}mm "
+                + ("--N" if row[f"{n}_tension_n"] is None else f"{row[f'{n}_tension_n']:+.1f}N")
+                for n in NAMES)
+            print(f"[debug] t={row['t_s']:5.2f}s aim={row['aim_deg']:3.0f} "
+                  f"near={near:.2f} far={far:.2f} stage={teleop.stage} | {cables}")
+
+    def close(self):
+        self.file.close()
+        peaks = "  ".join(f"{n} {self.peak[n]:.1f}N" if n in self.peak else f"{n} --" for n in NAMES)
+        print(f"[debug] session end, peak tension {peaks} -> {self.path}")
+
+    def plot(self):
+        """PNG of the whole session. Slow, so only call with the servos already stopped."""
+        with open(self.path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        if not rows:
+            return
+        try:
+            from matplotlib.figure import Figure   # no pyplot: nothing to open or close
+        except ImportError:
+            print(f"matplotlib not installed: no plot, data is in {self.path}")
+            return
+
+        def col(key):
+            return [float(r[key]) if r[key] else math.nan for r in rows]
+
+        t = col("t_s")
+        fig = Figure(figsize=(14, 9), layout="constrained")
+        aim, amount, cable, tension = fig.subplots(4, 1, sharex=True)
+        aim.plot(t, col("aim_deg"), ".", color="black", markersize=2)   # dots: no false line at 360 -> 0
+        aim.set(ylabel="aim (deg)", ylim=(0, 360), title=self.path.stem)
+        amount.plot(t, col("near"), label="NEAR")
+        amount.plot(t, col("far"), label="FAR")
+        amount.set(ylabel="0..1", ylim=(-0.05, 1.05))
+        for name, color in zip(NAMES, TENDON_C):
+            c = [v / 255 for v in color]
+            cable.plot(t, col(f"{name}_cmd_mm"), color=c, label=f"{name} asked")
+            cable.plot(t, col(f"{name}_meas_mm"), "--", color=c, label=f"{name} measured")
+            tension.plot(t, col(f"{name}_tension_n"), color=c, label=name)
+        cable.set(ylabel="cable pull (mm)")
+        tension.set(ylabel="tension (N, est.)", xlabel="time (s)")
+        if not self.peak:
+            tension.text(0.5, 0.5, "no tension data (dry run)", ha="center", transform=tension.transAxes)
+        for ax in (amount, cable, tension):
+            ax.legend(loc="upper right", fontsize=8, ncols=3)
+        fig.savefig(self.path.with_suffix(".png"), dpi=110)
+        print(f"plot saved to {self.path.with_suffix('.png')}")
 
 
 # ---------------------------------------------------------------------------
@@ -379,7 +504,7 @@ HELP = [
 ]
 
 
-def run_window(bus, dry_run):
+def run_window(bus, dry_run, log):
     import pygame
     pygame.init()
     screen = pygame.display.set_mode((1080, 620))
@@ -562,12 +687,14 @@ def run_window(bus, dry_run):
                                 pad.get_axis(pygame.CONTROLLER_AXIS_TRIGGERLEFT) / 32767.0)
 
             status = teleop.tick(dt)
+            log.update(teleop, status, time.monotonic())
             draw()
 
         teleop.set_live()                                       # normal quit: ease back to straight first
         teleop.relax()
         for _ in range(int(2.5 * TICK_HZ)):
             status = teleop.tick(1.0 / TICK_HZ)
+            log.update(teleop, status, time.monotonic())
             draw()
             clock.tick(TICK_HZ)
     finally:
@@ -581,19 +708,24 @@ def main(argv=None):
     ap.add_argument("--port", help="serial port, e.g. /dev/cu.usbmodem1101 (default: auto-detect)")
     args = ap.parse_args(argv)
 
-    with make_bus(args.dry_run, args.port) as bus:
-        bus.start()                                    # all limp
-        bus.run_in_background(100)
-        try:
-            run_window(bus, args.dry_run)
-        except KeyboardInterrupt:
-            print("stopping")
-        finally:
+    log = SessionLog(LOG_DIR / f"{time.strftime('%Y%m%d_%H%M%S')}.csv")
+    try:
+        with make_bus(args.dry_run, args.port) as bus:
+            bus.start()                                    # all limp
+            bus.run_in_background(100)
             try:
-                bus.release_all()
-            except Exception as exc:
-                print(f"release failed: {exc}")
-    # leaving the with-block stops all motors (on_exit="release": they go limp)
+                run_window(bus, args.dry_run, log)
+            except KeyboardInterrupt:
+                print("stopping")
+            finally:
+                try:
+                    bus.release_all()
+                except Exception as exc:
+                    print(f"release failed: {exc}")
+        # leaving the with-block stops all motors (on_exit="release": they go limp)
+    finally:                                               # also after a crash: that log matters most
+        log.close()
+        log.plot()
 
 
 if __name__ == "__main__":
