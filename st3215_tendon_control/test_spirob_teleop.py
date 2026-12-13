@@ -37,9 +37,9 @@ class TestSpeed(unittest.TestCase):
             t.tick(0.1)
         self.assertAlmostEqual(t.sent[0], st.PULL_MAX_MM)
 
-    def test_speed_change_during_stage_keeps_macro_slew(self):
+    def test_speed_change_during_whip_keeps_macro_slew(self):
         t = st.Teleop(SpeedBus())
-        t.next_stage()
+        t.whip()
         t.set_speed(20)
         self.assertEqual(t.slew, st.MACRO_SLEW_MM_PER_S)
         t.relax()

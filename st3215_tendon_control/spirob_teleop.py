@@ -31,20 +31,20 @@ TAUT - use the trim keys below to get there; that state is "zero".
 
 THE IDEA (from the SpiRobs paper, "Bioinspired grasping strategy" and "3-cable SpiRobs")
     AIM    a compass direction around the base: where the object is
-    NEAR   0..1  pull on the aim side      (the paper's F2: reach, wrap, grasp)
+    NEAR   0..1  pull on the aim side      (the paper's F2)
     FAR    0..1  pull on the opposite side (the paper's F1: curl up / pack)
 Bending toward a direction means pulling the cables on that side AND letting out the ones on
 the other side: each cable moves PULL_MAX_MM * (NEAR - FAR) * cos(aim - its angle). NEAR and
 FAR together cancel as bending and instead shorten all three a little (SQUEEZE_MM), which
-stiffens the arm - the paper's "reach" stage.
+stiffens the arm.
 
 CONTROLS (also listed in the window)
     Gamepad   left stick = aim, and how far you push = NEAR.  RT = NEAR.  LT = FAR.
-              A = next grasp stage   B = relax   X = whip   Y = whip + grab
+              B = relax   X = whip   Y = whip + grab
     Mouse     click or drag in the circle = aim and NEAR (stays where you leave it)
               scroll = FAR up/down   right-click = relax
     Keyboard  arrows = push the bend left/right/up/down   A/D = swing the aim around
-              W/S = FAR up/down   G = next grasp stage (Pack > Reach > Wrap > Grasp > Release)
+              W/S = FAR up/down
               H = whip   J = whip + grab   Space = relax (straight)   C = clear faults
               [ ] = rotate the picture to match where you sit   Q or Esc = quit (goes limp)
     Speed     , / . (or pad D-pad down / up, or drag the slider) = cable speed down / up
@@ -75,7 +75,7 @@ PULL_LIMIT_MM = 200.0              # no cable is ever asked to move further than
 SPEED_MM_PER_S = 60.0              # cable speed at start: manual moves, and the servo speed cap
 SPEED_MIN_MM_PER_S, SPEED_MAX_MM_PER_S = 10.0, 85.0   # ST3215 tops out near 85 mm/s on this spool
 SPEED_STEP_MM_PER_S = 5.0          # per , / . press
-MACRO_SLEW_MM_PER_S = 1000.0       # ... and during whip / stages (then only servo speed limits it)
+MACRO_SLEW_MM_PER_S = 1000.0       # ... and during a whip (then only servo speed limits it)
 TRIM_MM_PER_S = 10.0               # trim keys
 TICK_HZ = 50
 
@@ -96,15 +96,6 @@ AIM_RATE_DEG_S = 120.0             # A / D
 SCROLL_STEP = 0.05
 STICK_DEADZONE = 0.2
 
-# Grasp sequence: (name, seconds, NEAR, FAR). These are the paper's piecewise-linear stages.
-STAGES = [
-    ("Pack",    2.0, 0.0, 1.0),    # curl up away from the object
-    ("Reach",   2.0, 0.8, 1.0),    # add the aim side: uncurls and stiffens toward the object
-    ("Wrap",    3.0, 0.8, 0.0),    # slowly let the far side go: curls around the object
-    ("Grasp",   0.5, 1.0, 0.0),    # squeeze
-    ("Release", 2.0, 0.0, 0.0),
-]
-GRASP_STAGE = 4                    # 1-based position of "Grasp" in STAGES
 # Whip: sawtooth on the far side (wind up, then let go at once); "grab" then pulls the aim side.
 WHIP_WIND_S, WHIP_HOLD_S, WHIP_GRAB_DELAY_S = 2.0, 0.3, 0.5
 COMMAND_TIMEOUT_S = 0.5
@@ -160,15 +151,14 @@ class Timeline:
 
 
 class Teleop:
-    """Holds AIM / NEAR / FAR, runs the grasp stages and whip, and sends cable pulls to the bus."""
+    """Holds AIM / NEAR / FAR, runs the whip, and sends cable pulls to the bus."""
 
     def __init__(self, bus, ids=SERVO_IDS, pull_max=PULL_MAX_MM):
         self.bus, self.ids, self.pull_max = bus, list(ids), pull_max
         self.trim = [0.0] * len(self.ids)      # mm; moves each cable's "zero"
         self.aim = math.radians(90.0)
-        self.near = self.far = 0.0             # set by keys, mouse, stages; stay where left
+        self.near = self.far = 0.0             # set by keys, mouse, whip; stay where left
         self.live_near = self.live_far = 0.0   # gamepad: spring back when you let go
-        self.stage = 0                         # 0 = free, else 1-based index into STAGES
         self.timeline = None
         self.sent = [0.0] * len(self.ids)
         self.faults = {}
@@ -176,13 +166,13 @@ class Teleop:
 
     def set_speed(self, mm_s):
         """Cable speed (mm/s) for manual moves, and the servos' speed cap (which also limits
-        stages and whip)."""
+        the whip)."""
         self.speed = clamp(mm_s, SPEED_MIN_MM_PER_S, SPEED_MAX_MM_PER_S)
         if self.timeline is None:
             self.slew = self.speed
         self.bus.set_max_speed_mm(self.speed)
 
-    # ---- manual input (anything here stops a running stage/whip where it is)
+    # ---- manual input (anything here stops a running whip where it is)
     def _manual(self):
         self.timeline, self.slew = None, self.speed
 
@@ -198,44 +188,34 @@ class Teleop:
         self.set_vector(self.near * math.cos(self.aim) + dx, self.near * math.sin(self.aim) + dy)
 
     def rotate(self, d_rad):
-        self.aim += d_rad                      # aiming never interrupts a stage
+        self.aim += d_rad                      # aiming never interrupts a whip
 
     def add_far(self, d):
         self._manual()
         self.far = clamp(self.far + d, 0.0, 1.0)
 
     def set_live(self, aim=None, stick=0.0, near=0.0, far=0.0):
-        """Gamepad state every tick. The stick's push counts as NEAR only in free steering."""
+        """Gamepad state every tick. The stick's push counts as NEAR only when no whip is running."""
         if aim is not None:
             self.aim = aim
-        free = self.stage == 0 and self.timeline is None
-        self.live_near = clamp(max(near, stick if free else 0.0), 0.0, 1.0)
+        self.live_near = clamp(max(near, stick if self.timeline is None else 0.0), 0.0, 1.0)
         self.live_far = clamp(far, 0.0, 1.0)
 
     def add_trim(self, i, d_mm):
-        """Wind tendon i in (+) or out (-); i = None for all three. Does not touch a stage."""
+        """Wind tendon i in (+) or out (-); i = None for all three. Does not stop a whip."""
         for k in (range(len(self.ids)) if i is None else [i]):
             self.trim[k] = clamp(self.trim[k] + d_mm, -PULL_LIMIT_MM, PULL_LIMIT_MM)
 
     def relax(self):
         self._manual()
         self.near = self.far = 0.0
-        self.stage = 0
 
-    # ---- stages and whip
-    def next_stage(self):
-        self.stage = self.stage % len(STAGES) + 1
-        _, dur, n, f = STAGES[self.stage - 1]
-        self.timeline, self.slew = Timeline(self.near, self.far, [(dur, n, f)]), MACRO_SLEW_MM_PER_S
-        if self.stage == len(STAGES):
-            self.stage = 0
-
+    # ---- whip
     def whip(self, grab=False):
         steps = [(WHIP_WIND_S, 0.0, 1.0), (WHIP_HOLD_S, 0.0, 1.0), (0.0, 0.0, 0.0)]
         if grab:
             steps += [(WHIP_GRAB_DELAY_S, 0.0, 0.0), (0.0, 1.0, 0.0)]
         self.timeline, self.slew = Timeline(self.near, self.far, steps), MACRO_SLEW_MM_PER_S
-        self.stage = GRASP_STAGE if grab else 0    # after a grab, G = Release
 
     # ---- every tick
     def totals(self):
@@ -438,7 +418,7 @@ class SessionLog:
                 + ("--N" if row[f"{n}_tension_n"] is None else f"{row[f'{n}_tension_n']:+.1f}N")
                 for n in NAMES)
             print(f"[debug] t={row['t_s']:5.2f}s aim={row['aim_deg']:3.0f} "
-                  f"near={near:.2f} far={far:.2f} stage={teleop.stage} | {cables}")
+                  f"near={near:.2f} far={far:.2f} | {cables}")
 
     def close(self):
         self.file.close()
@@ -494,7 +474,6 @@ HELP = [
     ("RT", "NEAR"),
     ("LT / scroll / W S", "FAR (curl back)"),
     ("A D", "swing the aim"),
-    ("G  (pad A)", "next grasp stage"),
     ("H / J  (pad X / Y)", "whip / whip + grab"),
     ("Space / right-click  (pad B)", "relax"),
     ("1 2 3   (+Shift)", "trim tendon in (out)"),
@@ -583,12 +562,8 @@ def run_window(bus, dry_run, log):
                  x0 + 30, y + 22, DIM, small)
         text("bar = asked, white tick and (..) = where the servo is", x0, 172, DIM, small)
 
-        text("Grasp sequence", x0, 210)
-        for i, (name, *_rest) in enumerate(STAGES):
-            on = teleop.stage == i + 1
-            text(("> " if on else "  ") + name, x0 + 10 + (0 if on else 4), 238 + i * 22, FG if on else DIM, small)
         if teleop.timeline:
-            text("running ...", x0 + 150, 210, NEAR_C, small)
+            text("whip running ...", x0, 210, NEAR_C, small)
         for i, (what, does) in enumerate(HELP):
             text(what, x0 - 40, 360 + i * 21, FG, small)
             text(does, x0 + 170, 360 + i * 21, DIM, small)
@@ -612,8 +587,6 @@ def run_window(bus, dry_run, log):
                         running = False
                     elif e.key == pygame.K_SPACE:
                         teleop.relax()
-                    elif e.key == pygame.K_g:
-                        teleop.next_stage()
                     elif e.key == pygame.K_h:
                         teleop.whip()
                     elif e.key == pygame.K_j:
@@ -645,9 +618,7 @@ def run_window(bus, dry_run, log):
                     pad = None
                     teleop.set_live()
                 elif e.type == pygame.CONTROLLERBUTTONDOWN:
-                    if e.button == pygame.CONTROLLER_BUTTON_A:
-                        teleop.next_stage()
-                    elif e.button == pygame.CONTROLLER_BUTTON_B:
+                    if e.button == pygame.CONTROLLER_BUTTON_B:
                         teleop.relax()
                     elif e.button == pygame.CONTROLLER_BUTTON_X:
                         teleop.whip()
