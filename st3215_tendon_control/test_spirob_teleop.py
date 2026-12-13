@@ -56,6 +56,31 @@ class TestSpeed(unittest.TestCase):
         self.assertAlmostEqual(bus._max_speed, 60 / mm_per_step)
 
 
+class TestPositioning(unittest.TestCase):
+    def test_runs_the_whole_trajectory_and_stops_on_manual_input(self):
+        t = st.Teleop(st.MockBus())
+        t.set_vector(0.0, 0.5)                       # start bent: it must go to the start pose first
+        for _ in range(100):
+            t.tick(0.02)
+        t.toggle_positioning()
+        high, low, ticks = [0.0] * 3, [0.0] * 3, 0
+        while t.segments:
+            t.tick(0.02)
+            ticks += 1
+            self.assertLess(ticks, 5000)
+            if t.segment or t.s:                     # past the approach to the start pose
+                for s, target in zip(t.sent, t.targets()):
+                    self.assertAlmostEqual(s, target, delta=0.2)   # never outruns the speed setting
+            high, low = list(map(max, high, t.sent)), list(map(min, low, t.sent))
+        for h, lo in zip(high, low):
+            self.assertAlmostEqual(h, st.PULL_MAX_MM, delta=0.5)
+            self.assertLess(lo, -0.8 * st.PULL_MAX_MM)
+        self.assertEqual((t.near, t.far, t.common), (0.0, 0.0, 0.0))
+        t.toggle_positioning()
+        t.add_far(0.1)
+        self.assertFalse(t.segments)
+
+
 class TestSessionLog(unittest.TestCase):
     def test_session_file_has_a_row_per_tick_with_these_columns(self):
         tendon = ["cmd_mm", "meas_mm", "cmd_speed_mm_s", "meas_speed_mm_s", "tension_n", "current_ma"]

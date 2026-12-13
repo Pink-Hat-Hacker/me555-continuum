@@ -47,6 +47,9 @@ CONTROLS (also listed in the window)
               W/S = FAR up/down
               H = whip   J = whip + grab   Space = relax (straight)   C = clear faults
               [ ] = rotate the picture to match where you sit   Q or Esc = quit (goes limp)
+    Position  "Run positioning" button: the trajectory of matlab/LogSpiral_sim.m (curl on A, B,
+              C; steer 360 deg at 50 % and 90 %; all three together), paced so no cable exceeds
+              the speed setting. Click again, or use any NEAR / FAR control, to stop.
     Speed     , / . (or pad D-pad down / up, or drag the slider) = cable speed down / up
     Trim      hold 1 / 2 / 3 = wind tendon A / B / C in; with Shift = let it out
               hold = / - = all three in / out (hold - to free a collapsed arm)
@@ -100,6 +103,11 @@ STICK_DEADZONE = 0.2
 WHIP_WIND_S, WHIP_HOLD_S, WHIP_GRAB_DELAY_S = 2.0, 0.3, 0.5
 COMMAND_TIMEOUT_S = 0.5
 
+# Positioning run (matlab/LogSpiral_sim.m). Its full curl is PULL_MAX_MM here.
+POSITION_AMPS = (0.5, 0.9)         # curl amounts for the two 360 deg sweeps
+POSITION_AXIAL_MM = 15.0           # all three together. The sim asks 195 mm from an assumed, untested
+                                   # axial model, so this is deliberately much smaller
+
 LOG_DIR = Path(__file__).resolve().parent / "logs"
 DEBUG_PRINT_S = 0.25               # how often to print while moving
 
@@ -150,6 +158,31 @@ class Timeline:
         return self.cur
 
 
+def positioning_segments(pull_max=PULL_MAX_MM):
+    """The LogSpiral_sim trajectory as (label, mm, pose). pose(s), s = 0..1, gives
+    (aim, near, common mm); mm is the fastest cable travel per unit s, which sets the pace."""
+    def ease(s):
+        return 0.5 - 0.5 * math.cos(math.pi * s)
+
+    def ramp(label, aim, amp):                 # ease in, then back out
+        mm = math.pi / 2 * amp * pull_max
+        return [(label, mm, lambda s: (aim, amp * ease(s), 0.0)),
+                (label + ", release", mm, lambda s: (aim, amp * ease(1 - s), 0.0))]
+
+    out = []
+    for name, deg in zip(NAMES, TENDON_ANGLES_DEG):
+        out += ramp(f"curl on {name}", math.radians(deg), 1.0)
+    for amp in POSITION_AMPS:
+        up, down = ramp(f"curl toward 0 deg, {amp:.0%}", 0.0, amp)
+        sweep = (f"steer 360 deg, {amp:.0%}", 2 * math.pi * amp * pull_max,
+                 lambda s, amp=amp: (2 * math.pi * s, amp, 0.0))
+        out += [up, sweep, down]
+    mm = math.pi / 2 * POSITION_AXIAL_MM
+    out += [("all three in", mm, lambda s: (0.0, 0.0, POSITION_AXIAL_MM * ease(s))),
+            ("all three out", mm, lambda s: (0.0, 0.0, POSITION_AXIAL_MM * ease(1 - s)))]
+    return out
+
+
 class Teleop:
     """Holds AIM / NEAR / FAR, runs the whip, and sends cable pulls to the bus."""
 
@@ -160,6 +193,8 @@ class Teleop:
         self.near = self.far = 0.0             # set by keys, mouse, whip; stay where left
         self.live_near = self.live_far = 0.0   # gamepad: spring back when you let go
         self.timeline = None
+        self.segments, self.segment, self.s = [], 0, 0.0   # positioning run; empty = not running
+        self.common = 0.0                      # mm pulled on all three, only used by positioning
         self.sent = [0.0] * len(self.ids)
         self.faults = {}
         self.set_speed(SPEED_MM_PER_S)
@@ -175,6 +210,7 @@ class Teleop:
     # ---- manual input (anything here stops a running whip where it is)
     def _manual(self):
         self.timeline, self.slew = None, self.speed
+        self.segments, self.common = [], 0.0
 
     def set_vector(self, x, y):
         """Bend vector in the arm's frame: direction = aim, length (0..1) = NEAR."""
@@ -198,7 +234,7 @@ class Teleop:
         """Gamepad state every tick. The stick's push counts as NEAR only when no whip is running."""
         if aim is not None:
             self.aim = aim
-        self.live_near = clamp(max(near, stick if self.timeline is None else 0.0), 0.0, 1.0)
+        self.live_near = clamp(max(near, stick if self.timeline is None and not self.segments else 0.0), 0.0, 1.0)
         self.live_far = clamp(far, 0.0, 1.0)
 
     def add_trim(self, i, d_mm):
@@ -210,8 +246,36 @@ class Teleop:
         self._manual()
         self.near = self.far = 0.0
 
+    # ---- positioning run
+    def toggle_positioning(self):
+        running = bool(self.segments)
+        self.relax()
+        if not running:
+            self.segments, self.segment, self.s = positioning_segments(self.pull_max), 0, 0.0
+            print(f"[debug] positioning: {self.segments[0][0]}")
+        else:
+            print("[debug] positioning: stopped")
+
+    def _advance_positioning(self, dt):
+        # first get from wherever the arm was to the start pose, so the run is not distorted
+        if self.segment == 0 and self.s == 0.0:
+            self.aim, self.near, self.common = self.segments[0][2](0.0)
+            if any(abs(t - s) > 0.1 for t, s in zip(self.targets(), self.sent)):
+                return
+        _, mm, pose = self.segments[self.segment]
+        self.s = min(1.0, self.s + dt * self.speed / mm)
+        self.aim, self.near, self.common = pose(self.s)
+        if self.s == 1.0:
+            self.segment, self.s = self.segment + 1, 0.0
+            if self.segment == len(self.segments):
+                self.segments = []
+                print("[debug] positioning: done")
+            else:
+                print(f"[debug] positioning: {self.segments[self.segment][0]}")
+
     # ---- whip
     def whip(self, grab=False):
+        self.segments, self.common = [], 0.0
         steps = [(WHIP_WIND_S, 0.0, 1.0), (WHIP_HOLD_S, 0.0, 1.0), (0.0, 0.0, 0.0)]
         if grab:
             steps += [(WHIP_GRAB_DELAY_S, 0.0, 0.0), (0.0, 1.0, 0.0)]
@@ -223,7 +287,7 @@ class Teleop:
 
     def targets(self):
         near, far = self.totals()
-        return [clamp(p, -PULL_LIMIT_MM, PULL_LIMIT_MM) + t
+        return [clamp(p + self.common, -PULL_LIMIT_MM, PULL_LIMIT_MM) + t
                 for p, t in zip(pulls(self.aim, near, far, self.pull_max), self.trim)]
 
     def tick(self, dt):
@@ -231,6 +295,8 @@ class Teleop:
             self.near, self.far = self.timeline.advance(dt)
             if self.timeline.done:
                 self.timeline, self.slew = None, self.speed
+        if self.segments:
+            self._advance_positioning(dt)
         step = self.slew * dt
         self.sent = [s + clamp(t - s, -step, step) for s, t in zip(self.sent, self.targets())]
         for sid, f in zip(self.ids, self.sent):
@@ -505,6 +571,7 @@ def run_window(bus, dry_run, log):
     cx, cy, R = 300, 310, 230
     dragging, sliding, status, running = False, False, {}, True
     SLIDER = pygame.Rect(20, 94, 150, 12)
+    POSITION_BUTTON = pygame.Rect(620, 202, 200, 34)
 
     def slide_to(mx):
         k = clamp((mx - SLIDER.x) / SLIDER.w, 0.0, 1.0)
@@ -562,8 +629,13 @@ def run_window(bus, dry_run, log):
                  x0 + 30, y + 22, DIM, small)
         text("bar = asked, white tick and (..) = where the servo is", x0, 172, DIM, small)
 
+        running = bool(teleop.segments)
+        pygame.draw.rect(screen, NEAR_C if running else DIM, POSITION_BUTTON, 0 if running else 2, 6)
+        text("Stop positioning" if running else "Run positioning", x0 + 26, 210, BG if running else FG)
+        if running:
+            text(teleop.segments[teleop.segment][0], x0, 244, NEAR_C, small)
         if teleop.timeline:
-            text("whip running ...", x0, 210, NEAR_C, small)
+            text("whip running ...", x0 + 220, 212, NEAR_C, small)
         for i, (what, does) in enumerate(HELP):
             text(what, x0 - 40, 360 + i * 21, FG, small)
             text(does, x0 + 170, 360 + i * 21, DIM, small)
@@ -602,6 +674,8 @@ def run_window(bus, dry_run, log):
                     if e.button == 1 and SLIDER.inflate(0, 16).collidepoint(e.pos):
                         sliding = True
                         slide_to(e.pos[0])
+                    elif e.button == 1 and POSITION_BUTTON.collidepoint(e.pos):
+                        teleop.toggle_positioning()
                     elif e.button == 1 and math.hypot(e.pos[0] - cx, e.pos[1] - cy) <= R + 40:
                         dragging = True
                     elif e.button == 3:
