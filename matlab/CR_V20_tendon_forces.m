@@ -36,8 +36,7 @@ function res = CR_V20_tendon_forces(varargin)
 %     is printed for reference.
 %   * No cable friction (cf. the octopus-reaching paper in this course:
 %     friction in spiral channels is NOT small), no weight of the arm itself,
-%     linear elasticity, small-angle cable routing - the same fidelity as
-%     CR_V3_LogSpiral_sim.
+%     linear elasticity, small-angle cable routing.
 %   * Tensions are meaningful only while no joint is clamped at thetaMaxDeg:
 %     a fully closed notch also carries contact moment, so the reported
 %     tension there is a lower bound. nSat in the output counts clamped

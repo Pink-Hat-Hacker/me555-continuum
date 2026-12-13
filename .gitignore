@@ -1,3 +1,7 @@
 .venv
 __pycache__/
 graphify-out/
+.mujoco-venv
+# simulations/mujoco-2/opencr-mujoco/logs/
+**/.DS_Store
+.DS_Store

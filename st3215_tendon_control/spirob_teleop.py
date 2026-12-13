@@ -7,6 +7,21 @@ spirob_teleop.py - drive the three-tendon SpiRobs-style arm the way the paper's 
 
 Needs pygame (pip install pygame) and, for real servos, multi_torque.py in the same folder.
 
+LOGS: each session writes logs/<start time>.csv, one row per control tick (50 Hz), and after you
+quit, a .png next to it of aim, cable pull and tension (needs matplotlib). Columns, with units
+and signs; the last six repeat for tendons A, B and C (A_cmd_mm, ...). Empty = no value.
+    t_s               s since the session started
+    aim_deg           deg, 0..360, counterclockwise in the arm's frame (tendons at 32, 152, 272)
+    near, far         0..1
+    cmd_mm            mm of cable asked for. + = pulled in, - = let out, 0 = where it started
+    meas_mm           mm of cable the servo has actually moved, same signs
+    cmd_speed_mm_s    mm/s sent to the servo. + = winding in, - = paying out. Empty in --dry-run
+    meas_speed_mm_s   mm/s, change in meas_mm since the previous row, same signs
+    tension_n         N, filtered estimate from motor current (not a load cell, uncalibrated).
+                      + = servo driving to pull the cable tighter, - = driving to let it out
+                      (not compression: a cable cannot push). Empty in --dry-run
+    current_ma        mA, raw unfiltered motor current. A magnitude: never negative
+
 WHAT IS COMMANDED: CABLE LENGTH, NOT FORCE
 Each servo is told how many mm of cable to have pulled in (+) or let out (-) compared with
 where it was when the program started, and it turns either way to get there. (Force control
@@ -16,28 +31,41 @@ TAUT - use the trim keys below to get there; that state is "zero".
 
 THE IDEA (from the SpiRobs paper, "Bioinspired grasping strategy" and "3-cable SpiRobs")
     AIM    a compass direction around the base: where the object is
-    NEAR   0..1  pull on the aim side      (the paper's F2: reach, wrap, grasp)
+    NEAR   0..1  pull on the aim side      (the paper's F2)
     FAR    0..1  pull on the opposite side (the paper's F1: curl up / pack)
 Bending toward a direction means pulling the cables on that side AND letting out the ones on
-the other side: each cable moves PULL_MAX_MM * (NEAR - FAR) * cos(aim - its angle). NEAR and
+the other side: each cable moves PULL_MAX_MM * (NEAR - FAR) * cos(aim - its angle), times
+RELEASE_RATIO when that lets cable out (so the spools do not unwind). NEAR and
 FAR together cancel as bending and instead shorten all three a little (SQUEEZE_MM), which
-stiffens the arm - the paper's "reach" stage.
+stiffens the arm.
 
 CONTROLS (also listed in the window)
     Gamepad   left stick = aim, and how far you push = NEAR.  RT = NEAR.  LT = FAR.
-              A = next grasp stage   B = relax   X = whip   Y = whip + grab
+              right stick left/right = swing the aim
+              L1 = whip   R1 = whip + grab   X (cross) = relax
+              hold square / triangle / circle = wind tendon A / B / C in
+              D-pad right / left = all three in / out. While holding square / triangle / circle,
+              it moves only those tendons (left = let them out)
     Mouse     click or drag in the circle = aim and NEAR (stays where you leave it)
               scroll = FAR up/down   right-click = relax
     Keyboard  arrows = push the bend left/right/up/down   A/D = swing the aim around
-              W/S = FAR up/down   G = next grasp stage (Pack > Reach > Wrap > Grasp > Release)
+              W/S = FAR up/down
               H = whip   J = whip + grab   Space = relax (straight)   C = clear faults
               [ ] = rotate the picture to match where you sit   Q or Esc = quit (goes limp)
+    Position  "Run positioning" button: the trajectory of matlab/LogSpiral_sim.m (curl on A, B,
+              C; steer 360 deg at 50 % and 90 %; all three together), paced so no cable exceeds
+              the speed setting. Click again, or use any NEAR / FAR control, to stop.
+    Speed     , / . (or pad D-pad down / up, or drag the slider) = cable speed down / up,
+              trim controls included
     Trim      hold 1 / 2 / 3 = wind tendon A / B / C in; with Shift = let it out
               hold = / - = all three in / out (hold - to free a collapsed arm)
 """
 import argparse
+import csv
 import math
+import time
 from dataclasses import replace
+from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Configuration - edit these
@@ -48,39 +76,46 @@ NAMES = ["A", "B", "C"]
 TENDON_ANGLES_DEG = [32.0, 152.0, 272.0]   # where each tendon sits around the base (MATLAB legend)
 SCREEN_ROTATION_DEG = 0.0          # turns the picture so "up" on screen is "away from you"; [ ] keys
 
-PULL_MAX_MM = 50.0                 # cable pulled on the aim side at full NEAR. The MATLAB model's
-                                   # fullest curls use 76-107 mm: raise in steps once 50 looks safe
+PULL_MAX_MM = 175.0                # cable pulled at full NEAR or FAR: a full curl on the real arm
+RELEASE_RATIO = 0.5                # a cable being let out gets this fraction of the geometric amount,
+                                   # so spools do not unwind. Raise it if slack-side cables hold the
+                                   # arm back, lower it if they still unspool
 SQUEEZE_MM = 4.0                   # all three shortened by this when NEAR and FAR are both full
-PULL_LIMIT_MM = 150.0              # no cable is ever asked to move further than this from zero
-SLEW_MM_PER_S = 30.0               # how fast a cable target may move under manual control
-MACRO_SLEW_MM_PER_S = 1000.0       # ... and during whip / stages (then only servo speed limits it)
-TRIM_MM_PER_S = 10.0               # trim keys
+PULL_LIMIT_MM = 200.0              # no cable is ever asked to move further than this from zero
+                                   # (the spool holds ~3 turns = ~340 mm)
+SPEED_MM_PER_S = 60.0              # cable speed at start: manual moves, and the servo speed cap
+SPEED_MIN_MM_PER_S, SPEED_MAX_MM_PER_S = 10.0, 85.0   # ST3215 tops out near 85 mm/s on this spool
+SPEED_STEP_MM_PER_S = 5.0          # per , / . press
+MACRO_SLEW_MM_PER_S = 1000.0       # ... and during a whip (then only servo speed limits it)
 TICK_HZ = 50
 
 # Servo side. Speed and strength are tied together: TORQUE_LIMIT caps how hard a servo can
 # pull, and also how fast it can spin. Raise both for a snappier whip, carefully.
-TORQUE_LIMIT = 400                 # 0..1000 = 0..100 % of stall torque
-MAX_SPEED_STEPS_S = 1200.0         # 4096 steps = 1 turn = ~115 mm of cable, so 1200 is ~33 mm/s
+TORQUE_LIMIT = 500                 # 0..1000 = 0..100 % of stall torque
+MAX_SPEED_STEPS_S = 2150.0         # 4096 steps = 1 turn = ~115 mm of cable, so 2150 is ~60 mm/s
+                                   # (Teleop sets it from the speed control; this is the default)
+LOAD_SIGN = -1                     # these servos report load with the opposite sign: with +1,
+                                   # tension read negative while winding in and WIND_STOP_MA never tripped
 POSITION_GAIN = 8.0                # steps/s of speed per step of error; lower if a servo buzzes
-WIND_STOP_MA = 250.0               # stop winding IN while motor current is above this (jam guard)
+WIND_STOP_MA = 400.0               # stop winding IN while motor current is above this (jam guard).
+                                   # This caps cable tension: 400 mA ~ 24 N
 
 KEY_RATE = 0.7                     # NEAR / FAR change per second while a key is held
 AIM_RATE_DEG_S = 120.0             # A / D
 SCROLL_STEP = 0.05
 STICK_DEADZONE = 0.2
 
-# Grasp sequence: (name, seconds, NEAR, FAR). These are the paper's piecewise-linear stages.
-STAGES = [
-    ("Pack",    2.0, 0.0, 1.0),    # curl up away from the object
-    ("Reach",   2.0, 0.8, 1.0),    # add the aim side: uncurls and stiffens toward the object
-    ("Wrap",    3.0, 0.8, 0.0),    # slowly let the far side go: curls around the object
-    ("Grasp",   0.5, 1.0, 0.0),    # squeeze
-    ("Release", 2.0, 0.0, 0.0),
-]
-GRASP_STAGE = 4                    # 1-based position of "Grasp" in STAGES
 # Whip: sawtooth on the far side (wind up, then let go at once); "grab" then pulls the aim side.
 WHIP_WIND_S, WHIP_HOLD_S, WHIP_GRAB_DELAY_S = 2.0, 0.3, 0.5
 COMMAND_TIMEOUT_S = 0.5
+
+# Positioning run (matlab/LogSpiral_sim.m). Its full curl is PULL_MAX_MM here.
+POSITION_AMPS = (0.5, 0.9)         # curl amounts for the two 360 deg sweeps
+POSITION_AXIAL_MM = 15.0           # all three together. The sim asks 195 mm from an assumed, untested
+                                   # axial model, so this is deliberately much smaller
+
+LOG_DIR = Path(__file__).resolve().parent / "logs"
+DEBUG_PRINT_S = 0.25               # how often to print while moving
 
 
 # ---------------------------------------------------------------------------
@@ -89,12 +124,13 @@ COMMAND_TIMEOUT_S = 0.5
 def pulls(aim, near, far, pull_max=PULL_MAX_MM, squeeze=SQUEEZE_MM, angles_deg=TENDON_ANGLES_DEG):
     """mm of cable to pull in (+) or let out (-) on each tendon.
 
-    A tendon sitting exactly on the aim side must shorten the most, one on the opposite side
-    must lengthen the most, and one at right angles does not change: that is cos(aim - angle).
-    (Same rule as the pull1/2/3_mm columns of the MATLAB CSV.) The three always add up to 0."""
+    A tendon sitting exactly on the aim side shortens the most, one on the opposite side
+    lengthens the most, and one at right angles does not change: that is cos(aim - angle).
+    Lengthening is then scaled by RELEASE_RATIO."""
     bend = pull_max * (near - far)
     both = squeeze * min(near, far)
-    return [bend * math.cos(aim - math.radians(a)) + both for a in angles_deg]
+    moves = (bend * math.cos(aim - math.radians(a)) for a in angles_deg)
+    return [(m if m > 0 else m * RELEASE_RATIO) + both for m in moves]
 
 
 def clamp(x, lo, hi):
@@ -129,24 +165,59 @@ class Timeline:
         return self.cur
 
 
+def positioning_segments(pull_max=PULL_MAX_MM):
+    """The LogSpiral_sim trajectory as (label, mm, pose). pose(s), s = 0..1, gives
+    (aim, near, common mm); mm is the fastest cable travel per unit s, which sets the pace."""
+    def ease(s):
+        return 0.5 - 0.5 * math.cos(math.pi * s)
+
+    def ramp(label, aim, amp):                 # ease in, then back out
+        mm = math.pi / 2 * amp * pull_max
+        return [(label, mm, lambda s: (aim, amp * ease(s), 0.0)),
+                (label + ", release", mm, lambda s: (aim, amp * ease(1 - s), 0.0))]
+
+    out = []
+    for name, deg in zip(NAMES, TENDON_ANGLES_DEG):
+        out += ramp(f"curl on {name}", math.radians(deg), 1.0)
+    for amp in POSITION_AMPS:
+        up, down = ramp(f"curl toward 0 deg, {amp:.0%}", 0.0, amp)
+        sweep = (f"steer 360 deg, {amp:.0%}", 2 * math.pi * amp * pull_max,
+                 lambda s, amp=amp: (2 * math.pi * s, amp, 0.0))
+        out += [up, sweep, down]
+    mm = math.pi / 2 * POSITION_AXIAL_MM
+    out += [("all three in", mm, lambda s: (0.0, 0.0, POSITION_AXIAL_MM * ease(s))),
+            ("all three out", mm, lambda s: (0.0, 0.0, POSITION_AXIAL_MM * ease(1 - s)))]
+    return out
+
+
 class Teleop:
-    """Holds AIM / NEAR / FAR, runs the grasp stages and whip, and sends cable pulls to the bus."""
+    """Holds AIM / NEAR / FAR, runs the whip, and sends cable pulls to the bus."""
 
     def __init__(self, bus, ids=SERVO_IDS, pull_max=PULL_MAX_MM):
         self.bus, self.ids, self.pull_max = bus, list(ids), pull_max
         self.trim = [0.0] * len(self.ids)      # mm; moves each cable's "zero"
         self.aim = math.radians(90.0)
-        self.near = self.far = 0.0             # set by keys, mouse, stages; stay where left
+        self.near = self.far = 0.0             # set by keys, mouse, whip; stay where left
         self.live_near = self.live_far = 0.0   # gamepad: spring back when you let go
-        self.stage = 0                         # 0 = free, else 1-based index into STAGES
         self.timeline = None
-        self.slew = SLEW_MM_PER_S
+        self.segments, self.segment, self.s = [], 0, 0.0   # positioning run; empty = not running
+        self.common = 0.0                      # mm pulled on all three, only used by positioning
         self.sent = [0.0] * len(self.ids)
         self.faults = {}
+        self.set_speed(SPEED_MM_PER_S)
 
-    # ---- manual input (anything here stops a running stage/whip where it is)
+    def set_speed(self, mm_s):
+        """Cable speed (mm/s) for manual moves, and the servos' speed cap (which also limits
+        the whip)."""
+        self.speed = clamp(mm_s, SPEED_MIN_MM_PER_S, SPEED_MAX_MM_PER_S)
+        if self.timeline is None:
+            self.slew = self.speed
+        self.bus.set_max_speed_mm(self.speed)
+
+    # ---- manual input (anything here stops a running whip where it is)
     def _manual(self):
-        self.timeline, self.slew = None, SLEW_MM_PER_S
+        self.timeline, self.slew = None, self.speed
+        self.segments, self.common = [], 0.0
 
     def set_vector(self, x, y):
         """Bend vector in the arm's frame: direction = aim, length (0..1) = NEAR."""
@@ -160,44 +231,73 @@ class Teleop:
         self.set_vector(self.near * math.cos(self.aim) + dx, self.near * math.sin(self.aim) + dy)
 
     def rotate(self, d_rad):
-        self.aim += d_rad                      # aiming never interrupts a stage
+        self.aim += d_rad                      # aiming never interrupts a whip
 
     def add_far(self, d):
         self._manual()
         self.far = clamp(self.far + d, 0.0, 1.0)
 
     def set_live(self, aim=None, stick=0.0, near=0.0, far=0.0):
-        """Gamepad state every tick. The stick's push counts as NEAR only in free steering."""
+        """Gamepad state every tick. The stick's push counts as NEAR only when no whip is running."""
         if aim is not None:
             self.aim = aim
-        free = self.stage == 0 and self.timeline is None
-        self.live_near = clamp(max(near, stick if free else 0.0), 0.0, 1.0)
+        self.live_near = clamp(max(near, stick if self.timeline is None and not self.segments else 0.0), 0.0, 1.0)
         self.live_far = clamp(far, 0.0, 1.0)
 
     def add_trim(self, i, d_mm):
-        """Wind tendon i in (+) or out (-); i = None for all three. Does not touch a stage."""
+        """Wind tendon i in (+) or out (-); i = None for all three. Does not stop a whip."""
         for k in (range(len(self.ids)) if i is None else [i]):
             self.trim[k] = clamp(self.trim[k] + d_mm, -PULL_LIMIT_MM, PULL_LIMIT_MM)
+
+    def pad_trim(self, held, side, dt):
+        """Gamepad trim. held = tendon button states (A, B, C), side = D-pad right (+1) / left (-1).
+        Held tendons wind in, or follow the D-pad; with none held the D-pad moves all three."""
+        d = self.speed * dt
+        for i, h in enumerate(held):
+            if h:
+                self.add_trim(i, (side or 1) * d)
+        if side and not any(held):
+            self.add_trim(None, side * d)
 
     def relax(self):
         self._manual()
         self.near = self.far = 0.0
-        self.stage = 0
 
-    # ---- stages and whip
-    def next_stage(self):
-        self.stage = self.stage % len(STAGES) + 1
-        _, dur, n, f = STAGES[self.stage - 1]
-        self.timeline, self.slew = Timeline(self.near, self.far, [(dur, n, f)]), MACRO_SLEW_MM_PER_S
-        if self.stage == len(STAGES):
-            self.stage = 0
+    # ---- positioning run
+    def toggle_positioning(self):
+        running = bool(self.segments)
+        self.relax()
+        if not running:
+            self.segments, self.segment, self.s = positioning_segments(self.pull_max), 0, 0.0
+            print(f"[debug] positioning: {self.segments[0][0]}")
+        else:
+            print("[debug] positioning: stopped")
 
+    def _advance_positioning(self, dt):
+        # first get from wherever the arm was to the start pose, so the run is not distorted
+        if self.segment == 0 and self.s == 0.0:
+            self.aim, self.near, self.common = self.segments[0][2](0.0)
+            if any(abs(t - s) > 0.1 for t, s in zip(self.targets(), self.sent)):
+                return
+        _, mm, pose = self.segments[self.segment]
+        self.s = min(1.0, self.s + dt * self.speed / mm)
+        self.aim, self.near, self.common = pose(self.s)
+        if self.s == 1.0:
+            self.segment, self.s = self.segment + 1, 0.0
+            if self.segment == len(self.segments):
+                self.segments = []
+                print("[debug] positioning: done")
+            else:
+                print(f"[debug] positioning: {self.segments[self.segment][0]}")
+
+    # ---- whip
     def whip(self, grab=False):
-        steps = [(WHIP_WIND_S, 0.0, 1.0), (WHIP_HOLD_S, 0.0, 1.0), (0.0, 0.0, 0.0)]
+        self.segments, self.common = [], 0.0
+        wind = max(WHIP_WIND_S, self.pull_max / self.speed)   # long enough to reach full FAR
+        steps = [(wind, 0.0, 1.0), (WHIP_HOLD_S, 0.0, 1.0), (0.0, 0.0, 0.0)]
         if grab:
             steps += [(WHIP_GRAB_DELAY_S, 0.0, 0.0), (0.0, 1.0, 0.0)]
         self.timeline, self.slew = Timeline(self.near, self.far, steps), MACRO_SLEW_MM_PER_S
-        self.stage = GRASP_STAGE if grab else 0    # after a grab, G = Release
 
     # ---- every tick
     def totals(self):
@@ -205,14 +305,16 @@ class Teleop:
 
     def targets(self):
         near, far = self.totals()
-        return [clamp(p, -PULL_LIMIT_MM, PULL_LIMIT_MM) + t
+        return [clamp(p + self.common, -PULL_LIMIT_MM, PULL_LIMIT_MM) + t
                 for p, t in zip(pulls(self.aim, near, far, self.pull_max), self.trim)]
 
     def tick(self, dt):
         if self.timeline:
             self.near, self.far = self.timeline.advance(dt)
             if self.timeline.done:
-                self.timeline = None
+                self.timeline, self.slew = None, self.speed
+        if self.segments:
+            self._advance_positioning(dt)
         step = self.slew * dt
         self.sent = [s + clamp(t - s, -step, step) for s, t in zip(self.sent, self.targets())]
         for sid, f in zip(self.ids, self.sent):
@@ -256,6 +358,9 @@ class MockBus:
     def set_pull_mm(self, sid, mm):
         self.target[sid] = mm
 
+    def set_max_speed_mm(self, mm_s):
+        pass
+
     def release_all(self):
         pass
 
@@ -298,6 +403,9 @@ def with_length_control(bus_class):
                 self._goal[sid] = mm / self._mm_per_step[sid]
             self.set_torque(sid, 100)          # any pull above 0: keeps the motor on, feeds the watchdog
 
+        def set_max_speed_mm(self, mm_s):
+            self._max_speed = mm_s / min(self._mm_per_step.values())
+
         def _track(self, m, pos):
             d = super()._track(m, pos)
             self._wound[m.cfg.id] += d * m.cfg.direction
@@ -320,6 +428,8 @@ def with_length_control(bus_class):
             out = super().status()
             for sid in out:
                 out[sid]["pull_mm"] = self._wound[sid] * self._mm_per_step[sid]
+                out[sid]["cmd_speed_mm_s"] = (out[sid]["speed_cmd"] * self.motors[sid].cfg.direction
+                                              * self._mm_per_step[sid])
             return out
 
     return LengthBus
@@ -332,9 +442,109 @@ def make_bus(dry_run, port=None):
     motors = sorted((m for m in MOTORS if m.id in SERVO_IDS), key=lambda m: SERVO_IDS.index(m.id))
     if len(motors) != len(SERVO_IDS):
         raise SystemExit(f"SERVO_IDS {SERVO_IDS} not all found in multi_torque.MOTORS")
-    motors = [replace(m, torque_limit=TORQUE_LIMIT) for m in motors]
+    motors = [replace(m, torque_limit=TORQUE_LIMIT, load_sign=LOAD_SIGN) for m in motors]
     return with_length_control(TorqueBus)(port or PORT, motors, command_timeout=COMMAND_TIMEOUT_S,
                                           watchdog_action="release", on_exit="release")
+
+
+# ---------------------------------------------------------------------------
+# Session log: terminal debug lines, one CSV row per tick, one PNG after quitting
+# ---------------------------------------------------------------------------
+TENDON_COLUMNS = ["cmd_mm", "meas_mm", "cmd_speed_mm_s", "meas_speed_mm_s", "tension_n", "current_ma"]
+LOG_COLUMNS = ["t_s", "aim_deg", "near", "far"] + [f"{n}_{c}" for n in NAMES for c in TENDON_COLUMNS]
+
+
+class SessionLog:
+    """Columns, units and signs are described at the top of the file."""
+
+    def __init__(self, path, now=None):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = open(self.path, "w", newline="", buffering=1)   # per line: survives a crash
+        self.writer = csv.DictWriter(self.file, fieldnames=LOG_COLUMNS)
+        self.writer.writeheader()
+        self.start = time.monotonic() if now is None else now
+        self.previous = None                   # (now, row) of the previous tick
+        self.printed, self.moved = -math.inf, False
+        self.events, self.peak = set(), {}
+
+    def update(self, teleop, status, now):
+        for sid, fault in teleop.faults.items():
+            if (sid, fault) not in self.events:
+                print(f"[debug] FAULT servo {sid}: {fault}")
+        self.events = set(teleop.faults.items())
+
+        near, far = teleop.totals()
+        row = {"t_s": now - self.start, "aim_deg": math.degrees(teleop.aim) % 360,
+               "near": near, "far": far}
+        then, last = self.previous or (None, {})
+        for name, sid, mm in zip(NAMES, teleop.ids, teleop.sent):
+            st = status.get(sid, {})
+            meas, was = st.get("pull_mm"), last.get(f"{name}_meas_mm")
+            row[f"{name}_cmd_mm"] = mm
+            row[f"{name}_meas_mm"] = meas
+            row[f"{name}_cmd_speed_mm_s"] = st.get("cmd_speed_mm_s")
+            row[f"{name}_meas_speed_mm_s"] = (
+                None if meas is None or was is None or now <= then else (meas - was) / (now - then))
+            row[f"{name}_tension_n"] = tension = st.get("force_n")
+            row[f"{name}_current_ma"] = st.get("current_ma")
+            if tension is not None:
+                self.peak[name] = max(self.peak.get(name, 0.0), abs(tension))
+            if abs(mm - last.get(f"{name}_cmd_mm", 0.0)) > 0.01:
+                self.moved = True
+        self.writer.writerow(row)
+        self.previous = now, row
+
+        if self.moved and now - self.printed >= DEBUG_PRINT_S:
+            self.printed, self.moved = now, False
+            cables = "  ".join(
+                f"{n} {row[f'{n}_cmd_mm']:+6.1f}mm "
+                + ("--N" if row[f"{n}_tension_n"] is None else f"{row[f'{n}_tension_n']:+.1f}N")
+                for n in NAMES)
+            print(f"[debug] t={row['t_s']:5.2f}s aim={row['aim_deg']:3.0f} "
+                  f"near={near:.2f} far={far:.2f} | {cables}")
+
+    def close(self):
+        self.file.close()
+        peaks = "  ".join(f"{n} {self.peak[n]:.1f}N" if n in self.peak else f"{n} --" for n in NAMES)
+        print(f"[debug] session end, peak tension {peaks} -> {self.path}")
+
+    def plot(self):
+        """PNG of the whole session. Slow, so only call with the servos already stopped."""
+        with open(self.path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        if not rows:
+            return
+        try:
+            from matplotlib.figure import Figure   # no pyplot: nothing to open or close
+        except ImportError:
+            print(f"matplotlib not installed: no plot, data is in {self.path}")
+            return
+
+        def col(key):
+            return [float(r[key]) if r[key] else math.nan for r in rows]
+
+        t = col("t_s")
+        fig = Figure(figsize=(14, 9), layout="constrained")
+        aim, amount, cable, tension = fig.subplots(4, 1, sharex=True)
+        aim.plot(t, col("aim_deg"), ".", color="black", markersize=2)   # dots: no false line at 360 -> 0
+        aim.set(ylabel="aim (deg)", ylim=(0, 360), title=self.path.stem)
+        amount.plot(t, col("near"), label="NEAR")
+        amount.plot(t, col("far"), label="FAR")
+        amount.set(ylabel="0..1", ylim=(-0.05, 1.05))
+        for name, color in zip(NAMES, TENDON_C):
+            c = [v / 255 for v in color]
+            cable.plot(t, col(f"{name}_cmd_mm"), color=c, label=f"{name} asked")
+            cable.plot(t, col(f"{name}_meas_mm"), "--", color=c, label=f"{name} measured")
+            tension.plot(t, col(f"{name}_tension_n"), color=c, label=name)
+        cable.set(ylabel="cable pull (mm)")
+        tension.set(ylabel="tension (N, est.)", xlabel="time (s)")
+        if not self.peak:
+            tension.text(0.5, 0.5, "no tension data (dry run)", ha="center", transform=tension.transAxes)
+        for ax in (amount, cable, tension):
+            ax.legend(loc="upper right", fontsize=8, ncols=3)
+        fig.savefig(self.path.with_suffix(".png"), dpi=110)
+        print(f"plot saved to {self.path.with_suffix('.png')}")
 
 
 # ---------------------------------------------------------------------------
@@ -344,20 +554,20 @@ BG, FG, DIM = (24, 26, 30), (230, 230, 230), (120, 124, 132)
 NEAR_C, FAR_C, WARN_C = (80, 190, 255), (255, 160, 60), (255, 90, 90)
 TENDON_C = [(230, 80, 80), (90, 200, 110), (240, 190, 70)]     # as in the MATLAB plots
 HELP = [
-    ("Stick / drag / arrows", "aim + NEAR (bend toward)"),
+    ("L stick / drag / arrows", "aim + NEAR (bend toward)"),
     ("RT", "NEAR"),
     ("LT / scroll / W S", "FAR (curl back)"),
-    ("A D", "swing the aim"),
-    ("G  (pad A)", "next grasp stage"),
-    ("H / J  (pad X / Y)", "whip / whip + grab"),
-    ("Space / right-click  (pad B)", "relax"),
-    ("1 2 3   (+Shift)", "trim tendon in (out)"),
-    ("=   -", "trim all in / out"),
+    ("A D  (R stick)", "swing the aim"),
+    ("H / J  (pad L1 / R1)", "whip / whip + grab"),
+    ("Space / right-click  (pad X)", "relax"),
+    ("1 2 3   (+Shift)", "trim in (out); pad: sq tri circle"),
+    ("=  -  (D-pad right / left)", "trim all in / out"),
+    (",   .  (D-pad down / up)", "speed down / up (or drag the slider)"),
     ("C   [ ]   Q", "clear faults, rotate view, quit"),
 ]
 
 
-def run_window(bus, dry_run):
+def run_window(bus, dry_run, log):
     import pygame
     pygame.init()
     screen = pygame.display.set_mode((1080, 620))
@@ -377,7 +587,13 @@ def run_window(bus, dry_run):
     teleop = Teleop(bus)
     rot = math.radians(SCREEN_ROTATION_DEG)
     cx, cy, R = 300, 310, 230
-    dragging, status, running = False, {}, True
+    dragging, sliding, status, running = False, False, {}, True
+    SLIDER = pygame.Rect(20, 94, 150, 12)
+    POSITION_BUTTON = pygame.Rect(620, 202, 200, 34)
+
+    def slide_to(mx):
+        k = clamp((mx - SLIDER.x) / SLIDER.w, 0.0, 1.0)
+        teleop.set_speed(SPEED_MIN_MM_PER_S + k * (SPEED_MAX_MM_PER_S - SPEED_MIN_MM_PER_S))
 
     def to_screen(angle, r):
         return cx + r * math.cos(angle + rot), cy - r * math.sin(angle + rot)
@@ -403,6 +619,10 @@ def run_window(bus, dry_run):
         text("AIM", *to_screen(teleop.aim, R + 48), DIM, small)
         text(f"NEAR {near:4.2f}", 20, 16, NEAR_C)
         text(f"FAR  {far:4.2f}", 20, 42, FAR_C)
+        text(f"SPEED {teleop.speed:3.0f} mm/s", 20, 68)
+        pygame.draw.rect(screen, DIM, SLIDER, 1)
+        k = (teleop.speed - SPEED_MIN_MM_PER_S) / (SPEED_MAX_MM_PER_S - SPEED_MIN_MM_PER_S)
+        pygame.draw.rect(screen, FG, (SLIDER.x, SLIDER.y, k * SLIDER.w, SLIDER.h))
 
         x0, span = 620, max(teleop.pull_max, 1.0) * 1.3
         for i, sid in enumerate(teleop.ids):                    # cable bars: middle = zero, right = pulled in
@@ -427,12 +647,13 @@ def run_window(bus, dry_run):
                  x0 + 30, y + 22, DIM, small)
         text("bar = asked, white tick and (..) = where the servo is", x0, 172, DIM, small)
 
-        text("Grasp sequence", x0, 210)
-        for i, (name, *_rest) in enumerate(STAGES):
-            on = teleop.stage == i + 1
-            text(("> " if on else "  ") + name, x0 + 10 + (0 if on else 4), 238 + i * 22, FG if on else DIM, small)
+        running = bool(teleop.segments)
+        pygame.draw.rect(screen, NEAR_C if running else DIM, POSITION_BUTTON, 0 if running else 2, 6)
+        text("Stop positioning" if running else "Run positioning", x0 + 26, 210, BG if running else FG)
+        if running:
+            text(teleop.segments[teleop.segment][0], x0, 244, NEAR_C, small)
         if teleop.timeline:
-            text("running ...", x0 + 150, 210, NEAR_C, small)
+            text("whip running ...", x0 + 220, 212, NEAR_C, small)
         for i, (what, does) in enumerate(HELP):
             text(what, x0 - 40, 360 + i * 21, FG, small)
             text(does, x0 + 170, 360 + i * 21, DIM, small)
@@ -456,8 +677,6 @@ def run_window(bus, dry_run):
                         running = False
                     elif e.key == pygame.K_SPACE:
                         teleop.relax()
-                    elif e.key == pygame.K_g:
-                        teleop.next_stage()
                     elif e.key == pygame.K_h:
                         teleop.whip()
                     elif e.key == pygame.K_j:
@@ -466,13 +685,23 @@ def run_window(bus, dry_run):
                         teleop.clear_faults()
                     elif e.key in (pygame.K_LEFTBRACKET, pygame.K_RIGHTBRACKET):
                         rot += math.radians(15 if e.key == pygame.K_LEFTBRACKET else -15)
+                    elif e.key in (pygame.K_COMMA, pygame.K_PERIOD):
+                        teleop.set_speed(teleop.speed + SPEED_STEP_MM_PER_S
+                                         * (1 if e.key == pygame.K_PERIOD else -1))
                 elif e.type == pygame.MOUSEBUTTONDOWN:
-                    if e.button == 1 and math.hypot(e.pos[0] - cx, e.pos[1] - cy) <= R + 40:
+                    if e.button == 1 and SLIDER.inflate(0, 16).collidepoint(e.pos):
+                        sliding = True
+                        slide_to(e.pos[0])
+                    elif e.button == 1 and POSITION_BUTTON.collidepoint(e.pos):
+                        teleop.toggle_positioning()
+                    elif e.button == 1 and math.hypot(e.pos[0] - cx, e.pos[1] - cy) <= R + 40:
                         dragging = True
                     elif e.button == 3:
                         teleop.relax()
                 elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
-                    dragging = False
+                    dragging = sliding = False
+                elif e.type == pygame.MOUSEMOTION and sliding:
+                    slide_to(e.pos[0])
                 elif e.type == pygame.MOUSEWHEEL:
                     teleop.add_far(SCROLL_STEP * e.y)
                 elif e.type == pygame.CONTROLLERDEVICEADDED and pad is None:
@@ -481,14 +710,15 @@ def run_window(bus, dry_run):
                     pad = None
                     teleop.set_live()
                 elif e.type == pygame.CONTROLLERBUTTONDOWN:
-                    if e.button == pygame.CONTROLLER_BUTTON_A:
-                        teleop.next_stage()
-                    elif e.button == pygame.CONTROLLER_BUTTON_B:
+                    if e.button == pygame.CONTROLLER_BUTTON_A:          # SDL A = cross
                         teleop.relax()
-                    elif e.button == pygame.CONTROLLER_BUTTON_X:
+                    elif e.button == pygame.CONTROLLER_BUTTON_LEFTSHOULDER:
                         teleop.whip()
-                    elif e.button == pygame.CONTROLLER_BUTTON_Y:
+                    elif e.button == pygame.CONTROLLER_BUTTON_RIGHTSHOULDER:
                         teleop.whip(grab=True)
+                    elif e.button in (pygame.CONTROLLER_BUTTON_DPAD_UP, pygame.CONTROLLER_BUTTON_DPAD_DOWN):
+                        teleop.set_speed(teleop.speed + SPEED_STEP_MM_PER_S
+                                         * (1 if e.button == pygame.CONTROLLER_BUTTON_DPAD_UP else -1))
 
             keys = pygame.key.get_pressed()
             dx, dy = keys[pygame.K_RIGHT] - keys[pygame.K_LEFT], keys[pygame.K_UP] - keys[pygame.K_DOWN]
@@ -500,9 +730,9 @@ def run_window(bus, dry_run):
             shift = -1 if keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT] else 1
             for i, k in enumerate((pygame.K_1, pygame.K_2, pygame.K_3)):
                 if keys[k]:
-                    teleop.add_trim(i, shift * TRIM_MM_PER_S * dt)
+                    teleop.add_trim(i, shift * teleop.speed * dt)
             if keys[pygame.K_EQUALS] != keys[pygame.K_MINUS]:
-                teleop.add_trim(None, TRIM_MM_PER_S * dt * (1 if keys[pygame.K_EQUALS] else -1))
+                teleop.add_trim(None, teleop.speed * dt * (1 if keys[pygame.K_EQUALS] else -1))
             if keys[pygame.K_w] != keys[pygame.K_s]:
                 teleop.add_far(KEY_RATE * dt * (1 if keys[pygame.K_w] else -1))
             if dragging:
@@ -518,14 +748,24 @@ def run_window(bus, dry_run):
                 teleop.set_live(aim, stick,
                                 pad.get_axis(pygame.CONTROLLER_AXIS_TRIGGERRIGHT) / 32767.0,
                                 pad.get_axis(pygame.CONTROLLER_AXIS_TRIGGERLEFT) / 32767.0)
+                rx = pad.get_axis(pygame.CONTROLLER_AXIS_RIGHTX) / 32767.0
+                if abs(rx) > STICK_DEADZONE:                    # right = clockwise, like D
+                    teleop.rotate(-math.radians(AIM_RATE_DEG_S) * dt * rx)
+                teleop.pad_trim(                                # SDL X, Y, B = square, triangle, circle
+                    [pad.get_button(b) for b in (pygame.CONTROLLER_BUTTON_X, pygame.CONTROLLER_BUTTON_Y,
+                                                 pygame.CONTROLLER_BUTTON_B)],
+                    pad.get_button(pygame.CONTROLLER_BUTTON_DPAD_RIGHT)
+                    - pad.get_button(pygame.CONTROLLER_BUTTON_DPAD_LEFT), dt)
 
             status = teleop.tick(dt)
+            log.update(teleop, status, time.monotonic())
             draw()
 
         teleop.set_live()                                       # normal quit: ease back to straight first
         teleop.relax()
         for _ in range(int(2.5 * TICK_HZ)):
             status = teleop.tick(1.0 / TICK_HZ)
+            log.update(teleop, status, time.monotonic())
             draw()
             clock.tick(TICK_HZ)
     finally:
@@ -539,19 +779,24 @@ def main(argv=None):
     ap.add_argument("--port", help="serial port, e.g. /dev/cu.usbmodem1101 (default: auto-detect)")
     args = ap.parse_args(argv)
 
-    with make_bus(args.dry_run, args.port) as bus:
-        bus.start()                                    # all limp
-        bus.run_in_background(100)
-        try:
-            run_window(bus, args.dry_run)
-        except KeyboardInterrupt:
-            print("stopping")
-        finally:
+    log = SessionLog(LOG_DIR / f"{time.strftime('%Y%m%d_%H%M%S')}.csv")
+    try:
+        with make_bus(args.dry_run, args.port) as bus:
+            bus.start()                                    # all limp
+            bus.run_in_background(100)
             try:
-                bus.release_all()
-            except Exception as exc:
-                print(f"release failed: {exc}")
-    # leaving the with-block stops all motors (on_exit="release": they go limp)
+                run_window(bus, args.dry_run, log)
+            except KeyboardInterrupt:
+                print("stopping")
+            finally:
+                try:
+                    bus.release_all()
+                except Exception as exc:
+                    print(f"release failed: {exc}")
+        # leaving the with-block stops all motors (on_exit="release": they go limp)
+    finally:                                               # also after a crash: that log matters most
+        log.close()
+        log.plot()
 
 
 if __name__ == "__main__":
