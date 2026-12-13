@@ -34,7 +34,8 @@ THE IDEA (from the SpiRobs paper, "Bioinspired grasping strategy" and "3-cable S
     NEAR   0..1  pull on the aim side      (the paper's F2)
     FAR    0..1  pull on the opposite side (the paper's F1: curl up / pack)
 Bending toward a direction means pulling the cables on that side AND letting out the ones on
-the other side: each cable moves PULL_MAX_MM * (NEAR - FAR) * cos(aim - its angle). NEAR and
+the other side: each cable moves PULL_MAX_MM * (NEAR - FAR) * cos(aim - its angle), times
+RELEASE_RATIO when that lets cable out (so the spools do not unwind). NEAR and
 FAR together cancel as bending and instead shorten all three a little (SQUEEZE_MM), which
 stiffens the arm.
 
@@ -50,7 +51,8 @@ CONTROLS (also listed in the window)
     Position  "Run positioning" button: the trajectory of matlab/LogSpiral_sim.m (curl on A, B,
               C; steer 360 deg at 50 % and 90 %; all three together), paced so no cable exceeds
               the speed setting. Click again, or use any NEAR / FAR control, to stop.
-    Speed     , / . (or pad D-pad down / up, or drag the slider) = cable speed down / up
+    Speed     , / . (or pad D-pad down / up, or drag the slider) = cable speed down / up,
+              trim keys included
     Trim      hold 1 / 2 / 3 = wind tendon A / B / C in; with Shift = let it out
               hold = / - = all three in / out (hold - to free a collapsed arm)
 """
@@ -70,8 +72,10 @@ NAMES = ["A", "B", "C"]
 TENDON_ANGLES_DEG = [32.0, 152.0, 272.0]   # where each tendon sits around the base (MATLAB legend)
 SCREEN_ROTATION_DEG = 0.0          # turns the picture so "up" on screen is "away from you"; [ ] keys
 
-PULL_MAX_MM = 100.0                # cable pulled on the aim side at full NEAR. The MATLAB model's
-                                   # fullest curls use 76-107 mm; the MuJoCo model spirals fully at ~150
+PULL_MAX_MM = 175.0                # cable pulled at full NEAR or FAR: a full curl on the real arm
+RELEASE_RATIO = 0.5                # a cable being let out gets this fraction of the geometric amount,
+                                   # so spools do not unwind. Raise it if slack-side cables hold the
+                                   # arm back, lower it if they still unspool
 SQUEEZE_MM = 4.0                   # all three shortened by this when NEAR and FAR are both full
 PULL_LIMIT_MM = 200.0              # no cable is ever asked to move further than this from zero
                                    # (the spool holds ~3 turns = ~340 mm)
@@ -79,7 +83,6 @@ SPEED_MM_PER_S = 60.0              # cable speed at start: manual moves, and the
 SPEED_MIN_MM_PER_S, SPEED_MAX_MM_PER_S = 10.0, 85.0   # ST3215 tops out near 85 mm/s on this spool
 SPEED_STEP_MM_PER_S = 5.0          # per , / . press
 MACRO_SLEW_MM_PER_S = 1000.0       # ... and during a whip (then only servo speed limits it)
-TRIM_MM_PER_S = 10.0               # trim keys
 TICK_HZ = 50
 
 # Servo side. Speed and strength are tied together: TORQUE_LIMIT caps how hard a servo can
@@ -91,8 +94,7 @@ LOAD_SIGN = -1                     # these servos report load with the opposite 
                                    # tension read negative while winding in and WIND_STOP_MA never tripped
 POSITION_GAIN = 8.0                # steps/s of speed per step of error; lower if a servo buzzes
 WIND_STOP_MA = 400.0               # stop winding IN while motor current is above this (jam guard).
-                                   # This caps cable tension: 400 mA ~ 24 N (kt 1.08 N*m/A on the
-                                   # 18.25 mm spool, uncalibrated). Was 250 (~15 N)
+                                   # This caps cable tension: 400 mA ~ 24 N
 
 KEY_RATE = 0.7                     # NEAR / FAR change per second while a key is held
 AIM_RATE_DEG_S = 120.0             # A / D
@@ -118,12 +120,13 @@ DEBUG_PRINT_S = 0.25               # how often to print while moving
 def pulls(aim, near, far, pull_max=PULL_MAX_MM, squeeze=SQUEEZE_MM, angles_deg=TENDON_ANGLES_DEG):
     """mm of cable to pull in (+) or let out (-) on each tendon.
 
-    A tendon sitting exactly on the aim side must shorten the most, one on the opposite side
-    must lengthen the most, and one at right angles does not change: that is cos(aim - angle).
-    The three always add up to 0."""
+    A tendon sitting exactly on the aim side shortens the most, one on the opposite side
+    lengthens the most, and one at right angles does not change: that is cos(aim - angle).
+    Lengthening is then scaled by RELEASE_RATIO."""
     bend = pull_max * (near - far)
     both = squeeze * min(near, far)
-    return [bend * math.cos(aim - math.radians(a)) + both for a in angles_deg]
+    moves = (bend * math.cos(aim - math.radians(a)) for a in angles_deg)
+    return [(m if m > 0 else m * RELEASE_RATIO) + both for m in moves]
 
 
 def clamp(x, lo, hi):
@@ -276,7 +279,8 @@ class Teleop:
     # ---- whip
     def whip(self, grab=False):
         self.segments, self.common = [], 0.0
-        steps = [(WHIP_WIND_S, 0.0, 1.0), (WHIP_HOLD_S, 0.0, 1.0), (0.0, 0.0, 0.0)]
+        wind = max(WHIP_WIND_S, self.pull_max / self.speed)   # long enough to reach full FAR
+        steps = [(wind, 0.0, 1.0), (WHIP_HOLD_S, 0.0, 1.0), (0.0, 0.0, 0.0)]
         if grab:
             steps += [(WHIP_GRAB_DELAY_S, 0.0, 0.0), (0.0, 1.0, 0.0)]
         self.timeline, self.slew = Timeline(self.near, self.far, steps), MACRO_SLEW_MM_PER_S
@@ -712,9 +716,9 @@ def run_window(bus, dry_run, log):
             shift = -1 if keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT] else 1
             for i, k in enumerate((pygame.K_1, pygame.K_2, pygame.K_3)):
                 if keys[k]:
-                    teleop.add_trim(i, shift * TRIM_MM_PER_S * dt)
+                    teleop.add_trim(i, shift * teleop.speed * dt)
             if keys[pygame.K_EQUALS] != keys[pygame.K_MINUS]:
-                teleop.add_trim(None, TRIM_MM_PER_S * dt * (1 if keys[pygame.K_EQUALS] else -1))
+                teleop.add_trim(None, teleop.speed * dt * (1 if keys[pygame.K_EQUALS] else -1))
             if keys[pygame.K_w] != keys[pygame.K_s]:
                 teleop.add_far(KEY_RATE * dt * (1 if keys[pygame.K_w] else -1))
             if dragging:
