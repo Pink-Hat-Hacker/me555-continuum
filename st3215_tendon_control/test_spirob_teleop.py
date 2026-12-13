@@ -56,6 +56,14 @@ class TestSpeed(unittest.TestCase):
         self.assertAlmostEqual(bus._max_speed, 60 / mm_per_step)
 
 
+class TestPulls(unittest.TestCase):
+    def test_let_out_is_scaled_pull_in_is_not(self):
+        a, b, c = st.pulls(math.radians(32), 1.0, 0.0)
+        self.assertAlmostEqual(a, st.PULL_MAX_MM)
+        for let_out in (b, c):
+            self.assertAlmostEqual(let_out, -0.5 * st.PULL_MAX_MM * st.RELEASE_RATIO)
+
+
 class TestPositioning(unittest.TestCase):
     def test_runs_the_whole_trajectory_and_stops_on_manual_input(self):
         t = st.Teleop(st.MockBus())
@@ -74,7 +82,7 @@ class TestPositioning(unittest.TestCase):
             high, low = list(map(max, high, t.sent)), list(map(min, low, t.sent))
         for h, lo in zip(high, low):
             self.assertAlmostEqual(h, st.PULL_MAX_MM, delta=0.5)
-            self.assertLess(lo, -0.8 * st.PULL_MAX_MM)
+            self.assertLess(lo, -0.8 * st.RELEASE_RATIO * st.PULL_MAX_MM)
         self.assertEqual((t.near, t.far, t.common), (0.0, 0.0, 0.0))
         t.toggle_positioning()
         t.add_far(0.1)

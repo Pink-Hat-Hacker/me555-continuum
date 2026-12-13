@@ -120,7 +120,7 @@ def pulls(aim, near, far, pull_max=PULL_MAX_MM, squeeze=SQUEEZE_MM, angles_deg=T
 
     A tendon sitting exactly on the aim side must shorten the most, one on the opposite side
     must lengthen the most, and one at right angles does not change: that is cos(aim - angle).
-    (Same rule as the pull1/2/3_mm columns of the MATLAB CSV.) The three always add up to 0."""
+    The three always add up to 0."""
     bend = pull_max * (near - far)
     both = squeeze * min(near, far)
     return [bend * math.cos(aim - math.radians(a)) + both for a in angles_deg]
