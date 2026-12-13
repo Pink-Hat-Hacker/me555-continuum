@@ -41,7 +41,11 @@ stiffens the arm.
 
 CONTROLS (also listed in the window)
     Gamepad   left stick = aim, and how far you push = NEAR.  RT = NEAR.  LT = FAR.
-              B = relax   X = whip   Y = whip + grab
+              right stick left/right = swing the aim
+              L1 = whip   R1 = whip + grab   X (cross) = relax
+              hold square / triangle / circle = wind tendon A / B / C in
+              D-pad right / left = all three in / out. While holding square / triangle / circle,
+              it moves only those tendons (left = let them out)
     Mouse     click or drag in the circle = aim and NEAR (stays where you leave it)
               scroll = FAR up/down   right-click = relax
     Keyboard  arrows = push the bend left/right/up/down   A/D = swing the aim around
@@ -52,7 +56,7 @@ CONTROLS (also listed in the window)
               C; steer 360 deg at 50 % and 90 %; all three together), paced so no cable exceeds
               the speed setting. Click again, or use any NEAR / FAR control, to stop.
     Speed     , / . (or pad D-pad down / up, or drag the slider) = cable speed down / up,
-              trim keys included
+              trim controls included
     Trim      hold 1 / 2 / 3 = wind tendon A / B / C in; with Shift = let it out
               hold = / - = all three in / out (hold - to free a collapsed arm)
 """
@@ -244,6 +248,16 @@ class Teleop:
         """Wind tendon i in (+) or out (-); i = None for all three. Does not stop a whip."""
         for k in (range(len(self.ids)) if i is None else [i]):
             self.trim[k] = clamp(self.trim[k] + d_mm, -PULL_LIMIT_MM, PULL_LIMIT_MM)
+
+    def pad_trim(self, held, side, dt):
+        """Gamepad trim. held = tendon button states (A, B, C), side = D-pad right (+1) / left (-1).
+        Held tendons wind in, or follow the D-pad; with none held the D-pad moves all three."""
+        d = self.speed * dt
+        for i, h in enumerate(held):
+            if h:
+                self.add_trim(i, (side or 1) * d)
+        if side and not any(held):
+            self.add_trim(None, side * d)
 
     def relax(self):
         self._manual()
@@ -540,15 +554,15 @@ BG, FG, DIM = (24, 26, 30), (230, 230, 230), (120, 124, 132)
 NEAR_C, FAR_C, WARN_C = (80, 190, 255), (255, 160, 60), (255, 90, 90)
 TENDON_C = [(230, 80, 80), (90, 200, 110), (240, 190, 70)]     # as in the MATLAB plots
 HELP = [
-    ("Stick / drag / arrows", "aim + NEAR (bend toward)"),
+    ("L stick / drag / arrows", "aim + NEAR (bend toward)"),
     ("RT", "NEAR"),
     ("LT / scroll / W S", "FAR (curl back)"),
-    ("A D", "swing the aim"),
-    ("H / J  (pad X / Y)", "whip / whip + grab"),
-    ("Space / right-click  (pad B)", "relax"),
-    ("1 2 3   (+Shift)", "trim tendon in (out)"),
-    ("=   -", "trim all in / out"),
-    (",   .  (pad D-pad)", "speed down / up (or drag the slider)"),
+    ("A D  (R stick)", "swing the aim"),
+    ("H / J  (pad L1 / R1)", "whip / whip + grab"),
+    ("Space / right-click  (pad X)", "relax"),
+    ("1 2 3   (+Shift)", "trim in (out); pad: sq tri circle"),
+    ("=  -  (D-pad right / left)", "trim all in / out"),
+    (",   .  (D-pad down / up)", "speed down / up (or drag the slider)"),
     ("C   [ ]   Q", "clear faults, rotate view, quit"),
 ]
 
@@ -696,11 +710,11 @@ def run_window(bus, dry_run, log):
                     pad = None
                     teleop.set_live()
                 elif e.type == pygame.CONTROLLERBUTTONDOWN:
-                    if e.button == pygame.CONTROLLER_BUTTON_B:
+                    if e.button == pygame.CONTROLLER_BUTTON_A:          # SDL A = cross
                         teleop.relax()
-                    elif e.button == pygame.CONTROLLER_BUTTON_X:
+                    elif e.button == pygame.CONTROLLER_BUTTON_LEFTSHOULDER:
                         teleop.whip()
-                    elif e.button == pygame.CONTROLLER_BUTTON_Y:
+                    elif e.button == pygame.CONTROLLER_BUTTON_RIGHTSHOULDER:
                         teleop.whip(grab=True)
                     elif e.button in (pygame.CONTROLLER_BUTTON_DPAD_UP, pygame.CONTROLLER_BUTTON_DPAD_DOWN):
                         teleop.set_speed(teleop.speed + SPEED_STEP_MM_PER_S
@@ -734,6 +748,14 @@ def run_window(bus, dry_run, log):
                 teleop.set_live(aim, stick,
                                 pad.get_axis(pygame.CONTROLLER_AXIS_TRIGGERRIGHT) / 32767.0,
                                 pad.get_axis(pygame.CONTROLLER_AXIS_TRIGGERLEFT) / 32767.0)
+                rx = pad.get_axis(pygame.CONTROLLER_AXIS_RIGHTX) / 32767.0
+                if abs(rx) > STICK_DEADZONE:                    # right = clockwise, like D
+                    teleop.rotate(-math.radians(AIM_RATE_DEG_S) * dt * rx)
+                teleop.pad_trim(                                # SDL X, Y, B = square, triangle, circle
+                    [pad.get_button(b) for b in (pygame.CONTROLLER_BUTTON_X, pygame.CONTROLLER_BUTTON_Y,
+                                                 pygame.CONTROLLER_BUTTON_B)],
+                    pad.get_button(pygame.CONTROLLER_BUTTON_DPAD_RIGHT)
+                    - pad.get_button(pygame.CONTROLLER_BUTTON_DPAD_LEFT), dt)
 
             status = teleop.tick(dt)
             log.update(teleop, status, time.monotonic())

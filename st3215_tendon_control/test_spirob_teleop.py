@@ -56,6 +56,18 @@ class TestSpeed(unittest.TestCase):
         self.assertAlmostEqual(bus._max_speed, 60 / mm_per_step)
 
 
+class TestPadTrim(unittest.TestCase):
+    def test_tendon_buttons_and_dpad(self):
+        t = st.Teleop(st.MockBus())
+        d = t.speed * 0.1
+        t.pad_trim([True, False, False], 0, 0.1)         # button alone: that tendon in
+        self.assertEqual(t.trim, [d, 0.0, 0.0])
+        t.pad_trim([False, True, False], -1, 0.1)        # button + D-pad left: only that one out
+        self.assertEqual(t.trim, [d, -d, 0.0])
+        t.pad_trim([False, False, False], 1, 0.1)        # D-pad alone: all in
+        self.assertEqual(t.trim, [2 * d, 0.0, d])
+
+
 class TestPulls(unittest.TestCase):
     def test_let_out_is_scaled_pull_in_is_not(self):
         a, b, c = st.pulls(math.radians(32), 1.0, 0.0)
