@@ -77,7 +77,7 @@ TENDON_ANGLES_DEG = [32.0, 152.0, 272.0]   # where each tendon sits around the b
 SCREEN_ROTATION_DEG = 0.0          # turns the picture so "up" on screen is "away from you"; [ ] keys
 
 PULL_MAX_MM = 175.0                # cable pulled at full NEAR or FAR: a full curl on the real arm
-RELEASE_RATIO = 0.5                # a cable being let out gets this fraction of the geometric amount,
+RELEASE_RATIO = 0.45                # a cable being let out gets this fraction of the geometric amount,
                                    # so spools do not unwind. Raise it if slack-side cables hold the
                                    # arm back, lower it if they still unspool
 SQUEEZE_MM = 4.0                   # all three shortened by this when NEAR and FAR are both full
@@ -111,7 +111,7 @@ COMMAND_TIMEOUT_S = 0.5
 
 # Positioning run (matlab/LogSpiral_sim.m). Its full curl is PULL_MAX_MM here.
 POSITION_AMPS = (0.5, 0.9)         # curl amounts for the two 360 deg sweeps
-POSITION_AXIAL_MM = 15.0           # all three together. The sim asks 195 mm from an assumed, untested
+POSITION_AXIAL_MM = 150.0           # all three together. The sim asks 195 mm from an assumed, untested
                                    # axial model, so this is deliberately much smaller
 
 LOG_DIR = Path(__file__).resolve().parent / "logs"
