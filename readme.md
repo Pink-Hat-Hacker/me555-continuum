@@ -5,10 +5,10 @@ A three-tendon, 3D-printed (TPU 95A) continuum arm: CAD analysis, MuJoCo simulat
 *Design based on [SpiRobs](https://arxiv.org/pdf/2303.09861)*
 
 ## Team
-- Dylan | [LinkedIn](https://www.linkedin.com/in/dylan-venditti) | [Github](https://github.com/dvendi1)
-- Jarvis | [LinkedIn](https://www.linkedin.com/in/boyan-jiang-50385235a/) | [Github](https://github.com/jby17)
-- Kevin | [LinkedIn](https://www.linkedin.com/in/kevinrivera1975) | [Github](https://github.com/Kreaver)
-- Zoë | [LinkedIn](https://www.linkedin.com/in/zoe-yoyo-valladares/) | [Github](https://github.com/Pink-Hat-Hacke)
+- Dylan | [LinkedIn](https://www.linkedin.com/in/dylan-venditti) | [Github](https://github.com/dvendi1) | Subsystem: Arm, Housing
+- Jarvis | [LinkedIn](https://www.linkedin.com/in/boyan-jiang-50385235a/) | [Github](https://github.com/jby17) | Subsystem: Arm
+- Kevin | [LinkedIn](https://www.linkedin.com/in/kevinrivera1975) | [Github](https://github.com/Kreaver) | Subsystem: Arm
+- Zoë | [LinkedIn](https://www.linkedin.com/in/zoe-yoyo-valladares/) | [Github](https://github.com/Pink-Hat-Hacker) | Subsystem: Modeling, Controls
 
 ## Repository
 
